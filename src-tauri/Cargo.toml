@@ -1,0 +1,17 @@
+[package]
+name="orbitspace"
+version="0.1.0"
+edition="2021"
+
+[build-dependencies]
+tauri-build="2"
+
+[dependencies]
+orbit-engine={path="../engine"}
+tauri="2"
+serde={version="1",features=["derive"]}
+
+
+[features]
+default=['custom-protocol']
+custom-protocol=['tauri/custom-protocol']

@@ -1,0 +1,1 @@
+{"identifier":"main-local","description":"Local window can subscribe to scan progress only through the event API.","windows":["main"],"permissions":["core:event:allow-listen","core:event:allow-unlisten"]}
