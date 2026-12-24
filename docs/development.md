@@ -58,6 +58,6 @@ pnpm run build
 cargo build --locked --release -p orbitspace
 ```
 
-默认输出为 `target\release\orbitspace.exe`。修改前端后须重新生成 `dist`，再编译桌面程序。打包时保留构建目录中的 `WebView2Loader.dll`。发布前请核对随包组件的许可声明。请在独立目录解压验证，避免误用开发目录中的依赖。
+默认输出为 `target\release\orbitspace.exe`。修改前端后须重新生成 `dist`，再编译桌面程序。打包时保留构建目录中的 `WebView2Loader.dll`。发布时请随包附上 [LICENSE](../LICENSE)，核对第三方组件的许可声明，并按 GPLv3 第 6 条提供对应源码。请在独立目录解压验证，避免误用开发目录中的依赖。
 
 排查增量扫描时，可从 [管理员进程](../src-tauri/src/admin.rs)、[扫描任务](../src-tauri/src/worker.rs) 和 [USN 索引](../engine/src/usn.rs) 入手。对比冷启动和重复扫描时，分别记录建库、恢复、增量或回退状态。

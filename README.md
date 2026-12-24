@@ -8,7 +8,7 @@ OrbitSpace 帮你在 Windows 上找出占用磁盘空间最多的目录和文件
 
 **[下载 Windows x64 免安装版](https://github.com/Neo1A/OrbitSpace/releases/download/v0.1.0/OrbitSpace-v0.1.0-windows-x64.zip)** · [v0.1.0 预览版说明与 SHA-256](https://github.com/Neo1A/OrbitSpace/releases/tag/v0.1.0)
 
-[使用与排错](docs/guide.md) · [开发与测试](docs/development.md) · [反馈问题](https://github.com/Neo1A/OrbitSpace/issues)
+[使用与排错](docs/guide.md) · [开发与测试](docs/development.md) · [GPL-3.0-only](LICENSE) · [反馈问题](https://github.com/Neo1A/OrbitSpace/issues)
 
 ## 第一次扫描
 
@@ -36,4 +36,10 @@ OrbitSpace 帮你在 Windows 上找出占用磁盘空间最多的目录和文件
 
 ## 项目许可
 
-OrbitSpace 由 Neo1A 独立维护。项目尚未声明整体许可证。
+Copyright © 2026 Neo1A
+
+OrbitSpace 桌面应用（含前端）和 Rust 扫描引擎采用 [GNU 通用公共许可证第 3 版](LICENSE)（`GPL-3.0-only`），仅适用第 3 版。
+
+你可以使用、修改和再分发本软件，包括用于商业用途。分发修改版时，请保留适用的版权与许可声明，标明修改及日期，并按 GPLv3 授权。分发可执行文件时，还须按许可证第 6 条提供对应源码。
+
+本软件不提供任何担保，具体条款见[许可证全文](LICENSE)。第三方组件遵循各自的许可证。
