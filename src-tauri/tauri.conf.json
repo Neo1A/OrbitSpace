@@ -13,6 +13,9 @@
     "windows": [
       {
         "title": "OrbitSpace",
+        "visible": false,
+        "decorations": false,
+        "backgroundColor": "#101318",
         "width": 1190,
         "height": 780,
         "minWidth": 900,

@@ -3,13 +3,9 @@ use super::restore;
 #[repr(C)]
 #[derive(Default, Clone)]
 pub struct Node {
-    created: i64,
-    modified: i64,
     logical: i64,
     allocated: i64,
     attrs: u32,
-    tag: u32,
-    first: u32,
     sequence: u16,
     links: u16,
 }
@@ -18,17 +14,9 @@ pub struct Node {
 pub struct Edge {
     parent: u64,
     child: u64,
-    offset: u32,
-    next: u32,
 }
-#[repr(C)]
-#[derive(Default)]
-pub struct Cursor {
-    edges: u32,
-    words: u32,
-    invalid: u32,
-    orphans: u32,
-}
+// Hard limits are independent of allocator rounding.
+const EDGES_PER_SLOT: usize = 2;
 const MASK: u64 = (1 << 48) - 1;
 fn u16at(b: &[u8], i: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?))
@@ -69,9 +57,7 @@ fn local_stream(mut list: &[u8], id: u64) -> bool {
 
 struct Graph<'a> {
     nodes: &'a mut [Node],
-    edges: &'a mut [Edge],
-    names: &'a mut [u16],
-    cursor: &'a mut Cursor,
+    edges: &'a mut Vec<Edge>,
 }
 impl Graph<'_> {
     fn record(&mut self, b: &mut [u8], slot: usize) -> Option<()> {
@@ -95,6 +81,9 @@ impl Graph<'_> {
         let mut node = Node {
             sequence: seq,
             links: u16at(b, 18)?,
+            // Unknown default streams must fall back to a live listing. In
+            // particular, an unsupported stream is not a zero-length file.
+            logical: if dir { 0 } else { -1 },
             allocated: -1,
             ..Node::default()
         };
@@ -112,7 +101,7 @@ impl Graph<'_> {
                 break;
             }
             let len = u32at(b, pos + 4)? as usize;
-            if len < 24 || pos > end || len > end - pos || len % 8 != 0 {
+            if len < 24 || pos > end || len > end - pos || !len.is_multiple_of(8) {
                 return None;
             }
             let a = b.get(pos..pos + len)?;
@@ -126,8 +115,6 @@ impl Graph<'_> {
             };
             match kind {
                 0x10 if base == 0 => {
-                    node.created = u64at(v, 0)? as i64;
-                    node.modified = u64at(v, 8)? as i64;
                     node.attrs = (u32at(v, 32)? & 0xffff) | if dir { 16 } else { 0 };
                     standard = true;
                 }
@@ -137,30 +124,23 @@ impl Graph<'_> {
                     } // DOS-only alias
                     let n = *v.get(64)? as usize;
                     let raw = v.get(66..66 + n * 2)?;
-                    let offset = self.cursor.words as usize;
-                    let dst = self.names.get_mut(offset..offset + n + 1)?;
-                    if n == 0 {
+                    // Validate the raw names but never retain a second copy.
+                    // Visible paths come exclusively from the live directory walk.
+                    if n == 0
+                        || self.edges.len() >= self.nodes.len() * EDGES_PER_SLOT
+                        || matches!(raw, [46, 0] | [46, 0, 46, 0])
+                        || raw
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .any(|&pair| matches!(u16::from_le_bytes(pair), 0 | 47 | 58 | 92))
+                    {
                         return None;
                     }
-                    *dst.first_mut()? = n as u16;
-                    for (i, pair) in raw.chunks_exact(2).enumerate() {
-                        let c = u16at(pair, 0)?;
-                        if matches!(c, 0 | 47 | 58 | 92) {
-                            return None;
-                        }
-                        *dst.get_mut(i + 1)? = c;
-                    }
-                    if (n == 1 || n == 2) && dst.iter().skip(1).all(|&c| c == 46) {
-                        return None;
-                    }
-                    *self.edges.get_mut(self.cursor.edges as usize)? = Edge {
+                    self.edges.push(Edge {
                         parent: u64at(v, 0)?,
                         child: id,
-                        offset: offset as u32,
-                        next: 0,
-                    };
-                    self.cursor.edges += 1;
-                    self.cursor.words += n as u32 + 1;
+                    });
                 }
                 // A resident attribute list can reference many hard-link names.
                 // Accept a local, complete unnamed stream only when the list
@@ -179,7 +159,9 @@ impl Graph<'_> {
                         node.allocated = u64at(a, 40)? as i64;
                     }
                 }
-                0xc0 if resident => node.tag = u32at(v, 0)?,
+                0xc0 if resident => {
+                    u32at(v, 0)?;
+                }
                 _ => {}
             }
         }
@@ -195,12 +177,12 @@ impl Graph<'_> {
         Some(())
     }
 
-    fn link(&mut self) -> Option<()> {
+    fn orphan_count(&self) -> Option<usize> {
+        let mut orphans = 0;
         if self.nodes.get(5)?.attrs & 16 == 0 {
             return None;
         }
-        for i in (0..self.cursor.edges as usize).rev() {
-            let e = self.edges.get_mut(i)?;
+        for e in self.edges.iter() {
             let p = usize::try_from(e.parent & MASK).ok()?;
             let c = usize::try_from(e.child & MASK).ok()?;
             if p < 16 && p != 5 {
@@ -215,14 +197,10 @@ impl Graph<'_> {
                     .get(p)
                     .is_some_and(|n| n.sequence as u64 == e.parent >> 48 && n.attrs & 16 != 0)
             {
-                self.cursor.orphans += 1;
-                continue;
+                orphans += 1;
             }
-            let parent = self.nodes.get_mut(p)?;
-            e.next = parent.first;
-            parent.first = i as u32 + 1;
         }
-        Some(())
+        Some(orphans)
     }
 }
 #[cfg(test)]
@@ -241,27 +219,13 @@ mod tests {
         let edge = |parent: u64| Edge {
             parent,
             child: 7 << 48 | 17,
-            offset: 0,
-            next: 0,
         };
-        let mut edges = [edge(3 << 48 | 5), edge(3 << 48 | 16), edge(2 << 48 | 16)];
-        let mut cursor = Cursor {
-            edges: 3,
-            words: 0,
-            invalid: 0,
-            orphans: 0,
-        };
-        let mut g = Graph {
+        let mut edges = vec![edge(3 << 48 | 5), edge(3 << 48 | 16), edge(2 << 48 | 16)];
+        let g = Graph {
             nodes: &mut nodes,
             edges: &mut edges,
-            names: &mut [],
-            cursor: &mut cursor,
         };
-        g.link().unwrap();
-        assert_eq!(g.nodes[5].first, 1);
-        assert_eq!(g.nodes[16].first, 2);
-        assert_eq!(g.edges[1].next, 0);
-        assert_eq!(g.cursor.orphans, 1);
+        assert_eq!(g.orphan_count(), Some(1));
     }
 }
 
@@ -270,8 +234,6 @@ pub struct Index {
     pub(crate) serial: u32,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
-    names: Vec<u16>,
-    cursor: Cursor,
     next: usize,
 }
 impl Index {
@@ -282,9 +244,8 @@ impl Index {
         Some(Self {
             serial: 0,
             nodes: vec![Node::default(); count],
-            edges: vec![Edge::default(); count * 2],
-            names: vec![0; count * 40],
-            cursor: Cursor::default(),
+            // Reserve the same upper bounds, initialize only records actually read.
+            edges: Vec::with_capacity(count * EDGES_PER_SLOT),
             next: 0,
         })
     }
@@ -292,8 +253,6 @@ impl Index {
         Graph {
             nodes: &mut self.nodes,
             edges: &mut self.edges,
-            names: &mut self.names,
-            cursor: &mut self.cursor,
         }
     }
     pub fn feed(&mut self, record: &mut [u8]) -> Option<()> {
@@ -309,8 +268,23 @@ impl Index {
         if self.next != self.nodes.len() {
             return None;
         }
-        self.graph().link()?;
-        (self.cursor.orphans == 0).then_some(())
+        let valid = self.graph().orphan_count()? == 0;
+        if !valid {
+            return None;
+        }
+        self.edges = Vec::new();
+        Some(())
+    }
+    pub(crate) fn slots(&self) -> usize {
+        self.nodes.len()
+    }
+    pub(crate) fn matching_slot(&self, volume: u32, id: u64) -> Option<usize> {
+        if volume != self.serial {
+            return None;
+        }
+        let slot = usize::try_from(id & MASK).ok()?;
+        let n = self.nodes.get(slot)?;
+        (n.links > 0 && n.sequence as u64 == id >> 48).then_some(slot)
     }
     pub fn lookup(&self, id: u64, logical: u64) -> Option<u64> {
         let n = self.nodes.get(usize::try_from(id & MASK).ok()?)?;
@@ -326,80 +300,187 @@ impl Index {
     }
 }
 
-#[cfg(windows)]
-impl Index {
-    pub(crate) fn directory(
-        &self,
-        dir: u64,
-        vol: u32,
-        stop: &std::sync::atomic::AtomicBool,
-    ) -> Option<Vec<crate::Entry>> {
-        use std::os::windows::ffi::OsStringExt;
-        let parent = self.nodes.get((dir & MASK) as usize)?;
-        if parent.attrs & 0x410 != 16 || parent.sequence as u64 != dir >> 48 {
-            return None;
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    #[test]
+    fn slot_bitmap_matches_full_volume_and_reference_keys() {
+        let mut i = Index::new(130).unwrap();
+        i.serial = 123;
+        for slot in [17, 63, 64, 128, 129] {
+            i.nodes[slot].links = 1;
+            i.nodes[slot].sequence = 8;
         }
-        let mut next = parent.first;
-        let mut list = Vec::new();
-        while next != 0 {
-            if stop.load(std::sync::atomic::Ordering::Relaxed) || list.len() >= self.edges.len() {
-                return None;
+        let mut seen = crate::FileIds::new(Some(&i));
+        let mut expected = std::collections::HashSet::new();
+        for _ in 0..3 {
+            for vol in [123, 124] {
+                for seq in [8u64, 7] {
+                    for slot in [17, 63, 64, 65, 128, 129, 130, 5000] {
+                        let key = (seq << 48) | slot;
+                        assert_eq!(seen.insert(vol, key), expected.insert((vol, key)));
+                    }
+                }
             }
-            let edge = self.edges.get((next - 1) as usize)?;
-            if edge.parent != dir {
-                return None;
-            }
-            let slot = (edge.child & MASK) as usize;
-            let node = self.nodes.get(slot)?;
-            if node.sequence as u64 != edge.child >> 48 || node.logical < 0 || edge.child == dir {
-                return None;
-            }
-            let off = edge.offset as usize;
-            let len = *self.names.get(off)? as usize;
-            let name = std::ffi::OsString::from_wide(self.names.get(off + 1..off + 1 + len)?);
-            let cached = self
-                .lookup(edge.child, node.logical as u64)
-                .map(|bytes| (vol, edge.child, bytes, true));
-            list.push(crate::Entry {
-                name,
-                attrs: node.attrs,
-                len: node.logical as u64,
-                cached,
-            });
-            next = edge.next;
         }
-        // An empty or stale index must not hide the live directory.
-        (!list.is_empty()).then_some(list)
+        assert_eq!(seen.other.len() + 5, expected.len());
+        assert!(std::mem::size_of::<Node>() <= 24);
     }
-}
-#[test]
-#[cfg(windows)]
-fn graph_materializes_and_rejects_reused_directory() {
-    let mut i = Index::new(18).unwrap();
-    i.nodes[16] = Node {
-        sequence: 4,
-        attrs: 16,
-        first: 1,
-        ..Default::default()
-    };
-    i.nodes[17] = Node {
-        sequence: 7,
-        logical: 10,
-        allocated: 16,
-        links: 1,
-        ..Default::default()
-    };
-    let parent = 4 << 48 | 16;
-    i.edges[0] = Edge {
-        parent,
-        child: 7 << 48 | 17,
-        offset: 0,
-        next: 0,
-    };
-    i.names[..2].copy_from_slice(&[1, 65]);
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    let v = i.directory(parent, 3, &stop).unwrap();
-    assert_eq!(v[0].name, "A");
-    assert_eq!(v[0].cached.unwrap().2, 16);
-    assert!(i.directory(5 << 48 | 16, 3, &stop).is_none());
+
+    #[test]
+    fn incomplete_index_does_not_override_live_rows_or_link_ownership() {
+        use crate::{reconcile, Identity, Node as TreeNode, Stats};
+        use std::sync::atomic::AtomicBool;
+        let mut index = Index::new(20).unwrap();
+        index.serial = 42;
+        index.nodes[16] = Node {
+            sequence: 3,
+            links: 2,
+            logical: 9,
+            allocated: 16,
+            ..Node::default()
+        };
+        index.nodes[18] = Node {
+            sequence: 1,
+            links: 1,
+            logical: 4,
+            allocated: 8,
+            ..Node::default()
+        };
+        index.nodes[17] = Node {
+            sequence: 1,
+            links: 1,
+            logical: 4,
+            allocated: 8,
+            ..Node::default()
+        };
+        // One present file and its alias, missing file, stale length, reused
+        // slot, different volume, same length with changed allocation.
+        let items = [
+            (42, 3, 16, 9, 16, 0),
+            (42, 1, 19, 8, 24, 0),
+            (42, 1, 17, 6, 8, 0),
+            (42, 3, 16, 9, 16, 1),
+            (42, 4, 16, 9, 16, 1),
+            (24, 3, 16, 9, 16, 1),
+            (42, 1, 18, 4, 16, 2),
+        ];
+        for idx in [Some(&index), None] {
+            let mut stats = Stats::default();
+            let mut live = Vec::new();
+            let mut pending = Vec::new();
+            for (row, (volume, seq, slot, logical, allocated, parent)) in
+                items.into_iter().enumerate()
+            {
+                let mut node = TreeNode::default();
+                node.row.id = row;
+                node.row.logical = logical;
+                node.row.allocated = allocated;
+                node.row.parent = parent;
+                live.push(node);
+                pending.push(Identity {
+                    row,
+                    volume,
+                    key: (seq << 48) | slot,
+                });
+            }
+            assert!(
+                reconcile(&mut live, &pending, idx, &mut stats, &AtomicBool::new(true)).is_err()
+            );
+            reconcile(
+                &mut live,
+                &pending,
+                idx,
+                &mut stats,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(stats.allocated, 96);
+            assert_eq!(stats.aliases, 1);
+            assert_eq!(
+                (stats.verified, stats.indexed_dirs),
+                if idx.is_some() { (2, 2) } else { (0, 0) }
+            );
+            assert_eq!(
+                live.iter().map(|n| n.row.allocated).collect::<Vec<_>>(),
+                [16, 24, 8, 0, 16, 16, 16]
+            );
+            assert_eq!(live[2].row.logical, 6);
+            assert_eq!(live[3].row.flags, 8);
+        }
+    }
+
+    // A small, valid FILE record with a single resident default stream.
+    fn record() -> [u8; 1024] {
+        let mut b = [0u8; 1024];
+        b[..4].copy_from_slice(b"FILE");
+        b[4] = 48;
+        b[6] = 3;
+        b[16] = 1;
+        b[18] = 1;
+        b[20] = 56;
+        b[22] = 1;
+        b[24] = 156;
+        b[44] = 16;
+        b[48] = 8;
+        b[510] = 8;
+        b[1022] = 8;
+        b[56] = 16;
+        b[60] = 64;
+        b[72] = 36;
+        b[76] = 24;
+        b[120] = 128;
+        b[124] = 32;
+        b[136] = 5;
+        b[140] = 24;
+        b[152..156].fill(255);
+        b
+    }
+    #[test]
+    fn unsupported_streams_do_not_report_a_fake_empty_file() {
+        let mut i = Index::new(17).unwrap();
+        let mut empty = record();
+        empty[136] = 0;
+        i.graph().record(&mut empty, 16).unwrap();
+        assert_eq!(i.lookup(1 << 48 | 16, 0), Some(0));
+        let mut complex = record();
+        complex[132] = 1;
+        i.graph().record(&mut complex, 16).unwrap();
+        assert_eq!(i.nodes[16].logical, -1);
+        assert_eq!(i.lookup(1 << 48 | 16, 0), None);
+    }
+
+    #[test]
+    fn validates_named_edges_before_releasing_them() {
+        let mut i = Index::new(17).unwrap();
+        for _ in 0..5 {
+            i.feed(&mut [0; 1024]).unwrap();
+        }
+        let mut root = record();
+        root[22] = 3;
+        root[44] = 5;
+        i.feed(&mut root).unwrap();
+        for _ in 6..16 {
+            i.feed(&mut [0; 1024]).unwrap();
+        }
+        let mut child = record();
+        child.copy_within(120..156, 216);
+        child[120..216].fill(0);
+        child[24] = 252;
+        child[120] = 48;
+        child[124] = 96;
+        child[136] = 68;
+        child[140] = 24;
+        child[144] = 5;
+        child[150] = 1;
+        child[208] = 1;
+        child[209] = 1;
+        child[210] = 65;
+        i.feed(&mut child).unwrap();
+        assert_eq!(i.edges.len(), 1);
+        i.finish().unwrap();
+        assert!(i.edges.is_empty());
+        assert_eq!(i.lookup(1 << 48 | 16, 5), Some(8));
+    }
 }

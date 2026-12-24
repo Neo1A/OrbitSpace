@@ -5,6 +5,8 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "build": "tsc --noEmit && vite build",
+    "test:usage": "node --experimental-strip-types --test tests/usage.test.mjs",
+    "test:motion": "node --experimental-strip-types --test tests/motion.test.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

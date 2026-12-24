@@ -9,7 +9,7 @@ use std::{
 };
 #[link(name = "kernel32")]
 extern "system" {
-    fn DeviceIoControl(
+    pub(crate) fn DeviceIoControl(
         h: *mut std::ffi::c_void,
         code: u32,
         input: *const u8,
@@ -77,12 +77,10 @@ fn runs(first: &mut [u8]) -> Option<Vec<(u64, u64)>> {
     }
     None
 }
-pub fn load(root: &Path, stop: &AtomicBool) -> Option<Index> {
-    let path = root.to_str()?.as_bytes();
-    if path.len() != 3 || !path[0].is_ascii_alphabetic() || path[1] != b':' {
-        return None;
-    }
-    let mut file = File::open(format!("\\\\.\\{}:", path[0] as char)).ok()?;
+pub(crate) fn is_volume_root(root: &Path) -> bool {
+    matches!(root.as_os_str().as_encoded_bytes(), [drive, b':', b'\\' | b'/'] if drive.is_ascii_alphabetic())
+}
+fn volume_info(file: &File) -> Option<[u8; 96]> {
     let mut info = [0u8; 96];
     let mut returned = 0;
     // FSCTL_GET_NTFS_VOLUME_DATA, synchronous handle with a fixed output buffer.
@@ -102,6 +100,47 @@ pub fn load(root: &Path, stop: &AtomicBool) -> Option<Index> {
     {
         return None;
     }
+    Some(info)
+}
+pub fn load(root: &Path, stop: &AtomicBool) -> Option<Index> {
+    let (file, info) = open(root, stop)?;
+    build(file, info, stop)
+}
+
+// Volume serial, sector and cluster counts, geometry, MFT size and start.
+// Free and reserved cluster counters change during normal activity.
+pub(crate) fn fingerprint(info: &[u8; 96]) -> [u8; 56] {
+    let mut key = [0; 56];
+    key[..24].copy_from_slice(&info[..24]);
+    key[24..].copy_from_slice(&info[40..72]);
+    key
+}
+
+#[test]
+fn cache_key_detects_different_volumes_and_mft_layouts() {
+    let initial = [0; 96];
+    for byte in 0..96 {
+        let mut other = initial;
+        other[byte] = 1;
+        assert_eq!(
+            fingerprint(&initial) == fingerprint(&other),
+            (24..40).contains(&byte) || byte >= 72
+        );
+    }
+}
+
+pub(crate) fn open(root: &Path, stop: &AtomicBool) -> Option<(File, [u8; 96])> {
+    if !is_volume_root(root) || stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    let path = root.to_str()?.as_bytes();
+    let device = format!("\\\\.\\{}:", path[0] as char);
+    let file = File::open(device).ok()?;
+    let info = volume_info(&file)?;
+    Some((file, info))
+}
+
+pub(crate) fn build(mut file: File, info: [u8; 96], stop: &AtomicBool) -> Option<Index> {
     let clusters = number(&info, 16, 8)?;
     let cluster = number(&info, 44, 4)?;
     let width = number(&info, 48, 4)?;
@@ -118,7 +157,7 @@ pub fn load(root: &Path, stop: &AtomicBool) -> Option<Index> {
         return None;
     }
     let slots = usize::try_from(valid / width).ok()?;
-    let mut buf = vec![0u8; 1024 * 1024];
+    let mut buf = vec![0u8; cluster as usize];
     file.seek(SeekFrom::Start(start.checked_mul(cluster)?))
         .ok()?;
     file.read_exact(&mut buf[..cluster as usize]).ok()?;
@@ -128,8 +167,6 @@ pub fn load(root: &Path, stop: &AtomicBool) -> Option<Index> {
     }
     let mut index = Index::new(slots)?;
     index.serial = number(&info, 0, 4)? as u32;
-    // One sequential producer overlaps reads with decoding, with three
-    // reusable buffers limiting memory and backpressure on a slow decoder.
     let mut jobs = Vec::new();
     let mut remaining = valid;
     for (lcn, len) in parts {
@@ -151,33 +188,47 @@ pub fn load(root: &Path, stop: &AtomicBool) -> Option<Index> {
     if remaining != 0 {
         return None;
     }
-    pipeline(&mut file, jobs, width as usize, stop, &mut index)?;
+    pipeline(file, jobs, width as usize, stop, &mut index)?;
+    if stop.load(Ordering::Relaxed) {
+        return None;
+    }
     index.finish()?;
     Some(index)
 }
+
+const BLOCK: usize = 1024 * 1024;
+
 fn pipeline<R: Read + Seek + Send>(
-    file: &mut R,
+    mut file: R,
     jobs: Vec<(u64, u64, u64)>,
     width: usize,
     stop: &AtomicBool,
     index: &mut Index,
 ) -> Option<()> {
     use std::sync::mpsc::sync_channel;
+    if width == 0 || !BLOCK.is_multiple_of(width) {
+        return None;
+    }
     std::thread::scope(|scope| {
+        // A single sequential reader avoids competing for the volume with
+        // live directory enumeration. Decode the previous buffer concurrently.
         let (send, recv) = sync_channel(2);
         let (back, pool) = sync_channel(3);
         for _ in 0..3 {
-            back.send(vec![0u8; 1024 * 1024]).ok()?
+            back.send(vec![0u8; BLOCK]).ok()?;
         }
         let producer = scope.spawn(move || {
             for (offset, mut bytes, mut used) in jobs {
+                if used == 0 || used > bytes || !used.is_multiple_of(width as u64) {
+                    return None;
+                }
                 file.seek(SeekFrom::Start(offset)).ok()?;
                 while bytes > 0 {
+                    let mut block = pool.recv().ok()?;
                     if stop.load(Ordering::Relaxed) {
                         return None;
                     }
-                    let mut block = pool.recv().ok()?;
-                    let read = bytes.min(block.len() as u64);
+                    let read = bytes.min(BLOCK as u64);
                     file.read_exact(&mut block[..read as usize]).ok()?;
                     let take = used.min(read);
                     send.send((block, take as usize)).ok()?;
@@ -187,31 +238,88 @@ fn pipeline<R: Read + Seek + Send>(
             }
             Some(())
         });
-        for (mut block, len) in recv {
+        for (mut block, take) in recv {
             if stop.load(Ordering::Relaxed) {
                 return None;
             }
-            for record in block[..len].chunks_exact_mut(width) {
-                index.feed(record)?
+            for record in block[..take].chunks_exact_mut(width) {
+                index.feed(record)?;
             }
             let _ = back.send(block);
         }
         producer.join().ok()?
     })
 }
+
 #[test]
-fn pipeline_rejects_truncation_and_cancels() {
-    let mut idx = Index::new(20).unwrap();
-    for stop in [false, true] {
-        let mut f = std::io::Cursor::new(vec![0u8; 512]);
+fn pipeline_stops_on_short_read_bad_record_or_cancel() {
+    for case in 0..3 {
+        let mut idx = Index::new(20).unwrap();
+        let mut disk = vec![0u8; 2048];
+        if case == 1 {
+            disk[..4].copy_from_slice(b"FILE");
+            disk[22] = 1; // missing fixup array
+        }
+        if case == 0 {
+            disk.truncate(512);
+        }
         assert!(pipeline(
-            &mut f,
-            vec![(0, 1024, 1024)],
-            512,
-            &AtomicBool::new(stop),
+            std::io::Cursor::new(disk),
+            vec![(0, 1024, 1024); 20],
+            1024,
+            &AtomicBool::new(case == 2),
             &mut idx
         )
         .is_none());
+    }
+}
+
+#[test]
+fn pipeline_orders_fragments_and_ignores_cluster_padding() {
+    use std::io::Cursor;
+    for count in [1, 3, 4, 5, 17] {
+        let mut idx = Index::new(17).unwrap();
+        let mut disk = vec![0u8; count * 2048];
+        let mut jobs = vec![];
+        for i in 0..count {
+            let offset = (count - 1 - i) * 2048;
+            // A wrong feed order fails the slot check in Graph::record.
+            let record = &mut disk[offset..offset + 1024];
+            record[..4].copy_from_slice(b"FILE");
+            record[4] = 48;
+            record[6] = 3;
+            record[16] = 1;
+            record[18] = 1;
+            record[20] = 56;
+            record[22] = if i == 5 { 3 } else { 1 };
+            record[24] = 124;
+            record[44] = i as u8;
+            record[48] = 8;
+            record[510] = 8;
+            record[1022] = 8;
+            record[56] = 16;
+            record[60] = 64;
+            record[72] = 36;
+            record[76] = 24;
+            record[120..124].fill(255);
+            disk[offset + 1024..offset + 1028].copy_from_slice(b"FILE");
+            disk[offset + 1024 + 22] = 1;
+            jobs.push((offset as u64, 2048, 1024));
+        }
+        let files = Cursor::new(&disk);
+        assert!(pipeline(files, jobs, 1024, &AtomicBool::new(false), &mut idx).is_some());
+        if count == 17 {
+            idx.finish().unwrap();
+        }
+    }
+}
+#[test]
+fn accepts_only_drive_roots() {
+    for name in [r"C:\", "d:/"] {
+        assert!(is_volume_root(Path::new(name)));
+    }
+    for name in [r"C:", r"C:\test", "C:x", r"\\host\share\", r"1:\"] {
+        assert!(!is_volume_root(Path::new(name)));
     }
 }
 

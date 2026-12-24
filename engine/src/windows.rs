@@ -43,11 +43,7 @@ struct Standard {
     dir: u8,
     padding: [u8; 2],
 }
-pub fn measure(
-    path: &Path,
-    len: u64,
-    index: Option<&super::ntfs::Index>,
-) -> Option<(u32, u64, u64, bool)> {
+pub fn measure(path: &Path, len: u64) -> Option<(u32, u64, u64)> {
     let f = OpenOptions::new()
         .access_mode(128)
         .share_mode(7)
@@ -80,17 +76,17 @@ pub fn measure(
         return None;
     }
     let bytes = u64::try_from(data.allocation).ok()?;
-    let verified = index.and_then(|i| i.lookup(id, len)) == Some(bytes);
-    Some((info[7], id, bytes, verified))
+    Some((info[7], id, bytes))
 }
 
 // FILE_ID_BOTH_DIR_INFO contains length, allocation and file reference in the
 // same directory query. Discard the entire page set on any malformed entry.
 pub(super) fn listing(
-    index: Option<&super::ntfs::Index>,
-    used: &mut bool,
+    journal: Option<&super::usn::Journal>,
     dir: &Path,
     stop: &std::sync::atomic::AtomicBool,
+    page: &mut [u64],
+    limit: usize,
 ) -> Option<Vec<super::Entry>> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     let f = OpenOptions::new()
@@ -104,55 +100,65 @@ pub(super) fn listing(
     if unsafe { GetFileInformationByHandle(h, info.as_mut_ptr()) } == 0 || info[0] & 0x410 != 16 {
         return None;
     }
-    // Use only directories the caller can open, matching the live reference and sequence.
-    let reference = (info[11] as u64) << 32 | info[12] as u64;
-    if let Some(i) = index {
-        if reference & 0x0000_ffff_ffff_ffff != 5 && i.serial == info[7] {
-            if let Some(rows) = i.directory(reference, info[7], stop) {
-                *used = true;
-                return Some(rows);
-            }
-        }
+    let id = (info[11] as u64) << 32 | info[12] as u64;
+    let stamp = (info[6] as u64) << 32 | info[5] as u64;
+    if let Some(rows) = journal.and_then(|j| j.get(dir, id, info[7], stamp, limit)) {
+        return Some(rows);
     }
     let mut entries = Vec::new();
-    let mut page = vec![0u64; 8192];
+    let page_size = u32::try_from(std::mem::size_of_val(page)).ok()?;
     loop {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
-        if unsafe { GetFileInformationByHandleEx(h, 10, page.as_mut_ptr().cast(), 65536) } == 0 {
-            return (std::io::Error::last_os_error().raw_os_error() == Some(18)).then_some(entries);
+        if unsafe { GetFileInformationByHandleEx(h, 10, page.as_mut_ptr().cast(), page_size) } == 0
+        {
+            if std::io::Error::last_os_error().raw_os_error() != Some(18) {
+                return None;
+            }
+            if let Some(j) = journal {
+                j.put(dir, id, info[7], stamp, &entries);
+            }
+            return Some(entries);
         }
         // The backing storage is initialized and aligned for a Windows directory page.
-        let mut b = unsafe { std::slice::from_raw_parts(page.as_ptr().cast::<u8>(), 65536) };
+        let mut b =
+            unsafe { std::slice::from_raw_parts(page.as_ptr().cast::<u8>(), page_size as usize) };
         loop {
             let d = |i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
             let q = |i: usize| Some(u64::from_le_bytes(b.get(i..i + 8)?.try_into().ok()?));
             let next = d(0)? as usize;
             let len = d(60)? as usize;
             if len == 0
-                || len % 2 != 0
-                || len > 65536 - 104
-                || (next != 0 && (next < 104 + len || next % 8 != 0))
+                || !len.is_multiple_of(2)
+                || len > b.len().checked_sub(104)?
+                || (next != 0 && (next < 104 + len || !next.is_multiple_of(8)))
             {
                 return None;
             }
-            let words: Vec<_> = b
-                .get(104..104 + len)?
-                .chunks_exact(2)
-                .map(|s| u16::from_le_bytes([s[0], s[1]]))
-                .collect();
-            if words.iter().any(|c| matches!(c, 0 | 47 | 58 | 92)) {
+            // Windows is little-endian. A u64-aligned page, 8-byte record
+            // offsets and the 104-byte header guarantee UTF-16 alignment.
+            let raw = b.get(104..104 + len)?;
+            // SAFETY: all u16 bit patterns are valid. The page remains borrowed
+            // until OsString has copied the name and the next query starts.
+            let (prefix, words, suffix) = unsafe { raw.align_to::<u16>() };
+            if !prefix.is_empty()
+                || !suffix.is_empty()
+                || words.iter().any(|c| matches!(c, 0 | 47 | 58 | 92))
+            {
                 return None;
             }
-            let name = OsString::from_wide(&words);
-            if name != "." && name != ".." {
+            if !matches!(words, [46] | [46, 46]) {
+                if entries.len() >= limit {
+                    return None;
+                }
+                let name = OsString::from_wide(words);
                 let attrs = d(56)?;
                 let key = q(96)?;
                 let size = q(48)?;
                 let len = q(40)?;
                 let cached = (attrs & 0x5e10 == 0 && key != 0 && size <= i64::MAX as u64)
-                    .then_some((info[7], key, size, false));
+                    .then_some((info[7], key, size));
                 entries.push(super::Entry {
                     name,
                     attrs,

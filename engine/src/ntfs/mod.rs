@@ -26,7 +26,7 @@ fn parse(data: &[u8], id: u64, logical: i64) -> Option<(i64, u32)> {
             return Some((size?, links));
         }
         let len = dword(pos + 4)? as usize;
-        if len < 24 || len % 8 != 0 || len > end - pos || kind == 0x20 || kind == 0xc0 {
+        if len < 24 || !len.is_multiple_of(8) || len > end - pos || kind == 0x20 || kind == 0xc0 {
             return None;
         }
         if kind == 0x80 {
@@ -112,7 +112,7 @@ mod tests {
 // A raw NTFS FILE record has an update sequence number at every 512-byte
 // boundary. Reject torn records before using any attribute offsets.
 fn restore(record: &mut [u8]) -> bool {
-    if record.len() < 512 || record.len() % 512 != 0 || !record.starts_with(b"FILE") {
+    if record.len() < 512 || !record.len().is_multiple_of(512) || !record.starts_with(b"FILE") {
         return false;
     }
     let off = u16::from_le_bytes([record[4], record[5]]) as usize;
@@ -121,7 +121,12 @@ fn restore(record: &mut [u8]) -> bool {
         return false;
     }
     let marker = [record[off], record[off + 1]];
-    if record.chunks_exact(512).any(|s| s[510..] != marker) {
+    if record
+        .as_chunks::<512>()
+        .0
+        .iter()
+        .any(|s| s[510..] != marker)
+    {
         return false;
     }
     for sector in 1..count {

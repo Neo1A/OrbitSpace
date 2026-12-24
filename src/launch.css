@@ -1,0 +1,167 @@
+.brand-action {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-radius: 8px;
+}
+.brand-mark {
+  background: none;
+  box-shadow: none;
+}
+.brand-mark svg {
+  width: 100%;
+  height: 100%;
+}
+.satellite {
+  transform-origin: 64px 64px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .brand-mark .satellite {
+    transition: transform 0.38s var(--settle);
+  }
+  .brand-action:hover .satellite {
+    transform: rotate(48deg);
+  }
+}
+
+.launch {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  pointer-events: none;
+}
+.launch-matte {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(
+      ellipse 410px 360px at 50% 47%,
+      color-mix(in srgb, var(--blue) 12%, transparent),
+      transparent
+    ),
+    var(--bg-canvas);
+  pointer-events: auto;
+  animation: unveil var(--flight-time) ease-in-out both;
+}
+.launch-center {
+  position: absolute;
+  width: 84px;
+  height: 84px;
+  left: calc(50% - 42px);
+  top: calc(50% - 64px);
+}
+.launch-flight .satellite {
+  animation: satellite-turn 510ms cubic-bezier(0.2, 0.54, 0.24, 1) both;
+}
+.launch-orbits {
+  position: absolute;
+  width: 376px;
+  height: 376px;
+  top: -146px;
+  left: -146px;
+  color: var(--accent);
+  animation: orbit-guide 670ms var(--settle) both;
+}
+.launch-trace {
+  animation: trace-turn 670ms cubic-bezier(0.17, 0.48, 0.44, 1) both;
+}
+.launch-title {
+  position: absolute;
+  top: 96px;
+  width: 250px;
+  left: -83px;
+  text-align: center;
+  font: 650 25px/1.2 var(--font-display);
+  letter-spacing: -0.9px;
+  animation: word-in 625ms var(--settle) both;
+}
+.app.launching .brand-mark {
+  visibility: hidden;
+}
+.app.launching .brand-name {
+  animation: word-dock 0.16s 0.89s var(--settle) both;
+}
+.app.launching .capacity-panel {
+  animation: workspace-in 0.5s 0.45s var(--settle) both;
+}
+.app.launching .capacity circle[pathLength],
+.app.launching .capacity svg > circle[r="5"] {
+  transition-delay: 0.38s;
+}
+.app.launching .quick {
+  animation: workspace-in 0.4s 0.58s var(--settle) both;
+}
+@keyframes satellite-turn {
+  from {
+    transform: rotate(-260deg);
+  }
+}
+@keyframes trace-turn {
+  from {
+    transform: rotate(-210deg);
+  }
+  to {
+    transform: rotate(65deg);
+  }
+}
+@keyframes unveil {
+  0%,
+  47% {
+    opacity: 1;
+  }
+  76%,
+  100% {
+    opacity: 0;
+    visibility: hidden;
+  }
+}
+@keyframes orbit-guide {
+  from {
+    transform: scale(0.82);
+    opacity: 0;
+  }
+  52% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  to {
+    transform: scale(1.08);
+    opacity: 0;
+  }
+}
+@keyframes word-in {
+  0%,
+  10% {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  45%,
+  76% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+@keyframes word-dock {
+  from {
+    opacity: 0;
+    transform: translateX(5px);
+  }
+}
+@keyframes workspace-in {
+  from {
+    opacity: 0.4;
+    transform: translateY(10px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .launch {
+    display: none;
+  }
+  .app.launching .brand-mark {
+    visibility: visible;
+  }
+}
