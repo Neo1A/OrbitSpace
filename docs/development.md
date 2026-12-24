@@ -1,6 +1,6 @@
 # 开发与测试
 
-[返回首页](../README.md) · [扫描指南](guide.md)
+[返回首页](../README.md) · [扫描指南](guide.md) · [文件分类、云端校验与清理建议开发提案](file-classification.md)
 
 ## 从源码启动
 

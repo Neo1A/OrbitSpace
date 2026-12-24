@@ -8,7 +8,7 @@ OrbitSpace 帮你在 Windows 上找出占用磁盘空间最多的目录和文件
 
 **[下载 Windows x64 免安装版](https://github.com/Neo1A/OrbitSpace/releases/download/v0.1.0/OrbitSpace-v0.1.0-windows-x64.zip)** · [v0.1.0 预览版说明与 SHA-256](https://github.com/Neo1A/OrbitSpace/releases/tag/v0.1.0)
 
-[使用与排错](docs/guide.md) · [开发与测试](docs/development.md) · [GPL-3.0-only](LICENSE) · [反馈问题](https://github.com/Neo1A/OrbitSpace/issues)
+[使用与排错](docs/guide.md) · [开发与测试](docs/development.md) · [云端分类与清理建议（设计稿）](docs/file-classification.md) · [GPL-3.0-only](LICENSE) · [反馈问题](https://github.com/Neo1A/OrbitSpace/issues)
 
 ## 第一次扫描
 
