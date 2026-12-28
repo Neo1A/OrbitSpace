@@ -1,0 +1,32 @@
+.cloud-open,.cloud-panel button {
+  display:inline-flex; align-items:center; justify-content:center; gap:6px;
+  border:1px solid var(--line); border-radius:8px; padding:7px 12px;
+  background:var(--bg-surface); color:var(--accent); font:inherit;
+  white-space:nowrap; cursor:pointer;
+}
+.cloud-open { margin-left:auto; font-size:12px; padding:4px 10px }
+.cloud-panel {
+  position:fixed; margin:auto; width:min(490px,90vw); max-height:88vh;
+  border:1px solid var(--line); border-radius:18px; padding:24px;
+  color:var(--text-primary); background:var(--panel);
+  font-size:14px; line-height:1.55; overflow:auto; user-select:text;
+  box-shadow:0 24px 80px #0004;
+}
+.cloud-panel::backdrop { background:#060c1699 }
+.cloud-panel header,.cloud-actions { display:flex; align-items:center; gap:8px }
+.cloud-panel header { justify-content:space-between; font-size:18px }
+.cloud-panel header button { border:none; background:none }
+.cloud-panel section { background:var(--bg-surface); padding:14px; border-radius:10px; margin-top:14px }
+.cloud-panel b,.cloud-panel label,.cloud-panel code { display:block; overflow-wrap:anywhere }
+.cloud-panel label,.cloud-panel form,.cloud-actions { margin-top:16px }
+.cloud-panel p,.cloud-panel small,.cloud-site { color:var(--text-muted); font-size:13px; margin:8px 0 }
+.cloud-panel code,.cloud-panel [role=status] { font-size:13px; color:var(--accent) }
+.cloud-panel [role=status]:not(:empty) {margin-top:10px}
+.cloud-panel select,.cloud-panel input {
+  display:block; font:inherit; background:var(--bg-canvas); color:var(--text-primary);
+  width:100%; padding:9px 12px; margin:8px 0; border-radius:8px; border:1px solid var(--line);
+}
+.cloud-actions span { flex:1; overflow:hidden; text-overflow:ellipsis }
+.cloud-panel .primary { width:100%; margin-top:10px; color:white; background:#235ebc; padding:10px }
+.cloud-panel button:disabled { opacity:.55; cursor:wait }
+.cloud-panel button:hover,.cloud-open:hover { border-color:var(--accent) }

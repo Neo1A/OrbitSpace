@@ -2,6 +2,7 @@ import { useRef, useLayoutEffect, useState } from "react";
 
 import { File, Folder, ChevronRight } from "lucide-react";
 import { Distribution, type DistributionFocus } from "./distribution";
+import { OrbitMap } from "./orbit-map";
 import {
   fmt,
   allocationShare,
@@ -36,7 +37,7 @@ export type Row = {
   parent: number;
   flags: number;
 };
-export type Page = { here: Row; items: Row[]; crumbs: Row[]; total: number };
+export type Page = { here: Row; items: Row[]; crumbs: Row[]; total: number; token: number };
 export type T = (zh: string, en: string) => string;
 export function Metric({ n, big = false }: { n?: number; big?: boolean }) {
   const [value, unit] = n == null ? ["—", ""] : fmt(n).split(" ");
@@ -189,6 +190,17 @@ export function useHighlight(
       open={navigate}
     />
   );
+  const orbit = (
+    <OrbitMap
+      rows={rows}
+      total={total}
+      t={t}
+      active={hover}
+      onHighlight={highlight}
+      onLeave={reset}
+      open={navigate}
+    />
+  );
   const tip = tooltipOpen && selected && (
     <div ref={tipRef} role="tooltip" className="swatch-tip visible">
       <div className="swatch-tip-head">
@@ -310,5 +322,5 @@ export function useHighlight(
       })}
     </tbody>
   );
-  return { body, distribution, tip, reset };
+  return { body, distribution, orbit, tip, reset };
 }

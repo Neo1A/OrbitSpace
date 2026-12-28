@@ -254,7 +254,7 @@ pub fn serve(reader: File) -> io::Result<()> {
     }
 }
 
-fn local_target(path: &str) -> Result<(), String> {
+pub(crate) fn local_target(path: &str) -> Result<(), String> {
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
     let b = path.as_bytes();
     if b.len() >= 3

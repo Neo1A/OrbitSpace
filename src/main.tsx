@@ -1,10 +1,13 @@
+import { CloudPanel } from "./cloud";
 import {
+  Component,
   useCallback,
   useLayoutEffect,
   useEffect,
   useState,
   useRef,
   Fragment,
+  type ReactNode,
 } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
@@ -55,6 +58,58 @@ import { fmt, pct } from "./usage";
 // Match the initial frame to the saved appearance before React mounts.
 document.documentElement.dataset.theme =
   localStorage.theme === "light" ? "light" : "dark";
+
+// Last line of defence: a render error shows a reload prompt instead of a
+// blank window.
+class ErrorBoundary extends Component<
+  { children: ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    const en = localStorage.lang === "en";
+    return (
+      <div
+        role="alert"
+        style={{
+          height: "100%",
+          display: "grid",
+          placeItems: "center",
+          background: "var(--bg-canvas)",
+          color: "var(--text-primary)",
+          fontFamily: "var(--font-ui)",
+        }}
+      >
+        <div style={{ textAlign: "center", padding: 24 }}>
+          <p style={{ margin: "0 0 14px", fontSize: 14 }}>
+            {en
+              ? "Something went wrong while drawing the interface."
+              : "界面绘制时出了问题。"}
+          </p>
+          <button
+            type="button"
+            onClick={() => location.reload()}
+            style={{
+              border: "1px solid var(--hairline-strong)",
+              background: "var(--bg-surface)",
+              color: "var(--text-primary)",
+              borderRadius: 999,
+              padding: "7px 18px",
+              fontSize: 13,
+              cursor: "pointer",
+            }}
+          >
+            {en ? "Reload" : "重新加载"}
+          </button>
+        </div>
+      </div>
+    );
+  }
+}
 function App() {
   const reduced = useReducedMotion();
   const [launching, setLaunching] = useState(!reduced);
@@ -120,6 +175,9 @@ function App() {
   const [loading, setLoading] = useState(false),
     [refreshing, setRefreshing] = useState(false);
   const job = useRef(0),
+    // Job whose final result (or failure) is already applied; late progress
+    // events for it must not overwrite the settled stats.
+    settled = useRef(0),
     lastFilter = useRef(""),
     direction = useRef<"up" | "down" | "enter" | null>(null),
     rowMotion = useRef<Animation | null>(null),
@@ -146,6 +204,9 @@ function App() {
   const measureSort = useSortMotion(canvas, page);
   const sorting = useRef(false);
   const [home, setHome] = useState(false);
+  const [viz, setViz] = useState<"orbit" | "ring">(() =>
+    localStorage.viz === "ring" ? "ring" : "orbit",
+  );
   const rows = page?.items ?? [],
     here = page?.here,
     preview = home || (!stats && !busy);
@@ -153,7 +214,7 @@ function App() {
   const awaitingAllocation = busy && stats?.mode.includes("读取");
   const allocated = awaitingAllocation ? undefined : (here?.allocated ?? stats?.allocated);
   const logical = here?.logical ?? stats?.logical;
-  const { body, distribution, tip, reset } = useHighlight(
+  const { body, distribution, orbit, tip, reset } = useHighlight(
     rows,
     here?.allocated ?? 0,
     t,
@@ -189,7 +250,11 @@ function App() {
   useEffect(() => {
     refresh();
     const sub = listen<[number, Stats]>("progress", (e) => {
-      if (active.current && job.current === e.payload[0])
+      if (
+        active.current &&
+        job.current === e.payload[0] &&
+        settled.current !== e.payload[0]
+      )
         setStats(e.payload[1]);
     });
     return () => {
@@ -396,16 +461,17 @@ function App() {
     setPage(undefined);
     go(0);
     try {
-      setStats(
-        await invoke<Stats>("start", {
-          path: target,
-          bulk: !!fast,
-          job: token,
-        }),
-      );
+      const result = await invoke<Stats>("start", {
+        path: target,
+        bulk: !!fast,
+        job: token,
+      });
+      settled.current = token;
+      setStats(result);
       history.current.clear();
       resultScroll.current = 0;
     } catch (e) {
+      settled.current = token;
       direction.current = null;
       pendingScroll.current = previous.scroll;
       setStats(previous.stats);
@@ -426,7 +492,7 @@ function App() {
   }
   useEffect(() => {
     function key(e: KeyboardEvent) {
-      if (e.isComposing || e.defaultPrevented) return;
+      if (e.isComposing || e.defaultPrevented || document.querySelector("dialog.cloud-panel[open]")) return;
       if ((modal || help) && e.key === "Tab") {
         const controls = document.querySelectorAll<HTMLElement>(
           ".drawer.open button:not([tabindex='-1']):enabled,.popover.open button:enabled",
@@ -920,6 +986,7 @@ function App() {
                           </span>
                         )}
                       </nav>
+                      {page && !busy && !loading && <CloudPanel key={page.token} page={page} en={!!lang} />}
                       <span className="state-meta">
                         {stats
                           ? t("耗时 ", "Elapsed ") +
@@ -1006,7 +1073,36 @@ function App() {
                     </div>
                   </section>
 
-                  {page && distribution}
+                  {page && (
+                    <>
+                      <div
+                        className="viz-switch"
+                        role="group"
+                        aria-label={t("分布视图", "Usage view")}
+                      >
+                        {(
+                          [
+                            ["orbit", t("轨道星图", "Orbit map")],
+                            ["ring", t("环图", "Ring")],
+                          ] as const
+                        ).map(([value, label]) => (
+                          <button
+                            key={value}
+                            type="button"
+                            aria-pressed={viz === value}
+                            onClick={() => {
+                              reset();
+                              setViz(value);
+                              localStorage.viz = value;
+                            }}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                      {viz === "orbit" ? orbit : distribution}
+                    </>
+                  )}
                   {page && (
                     <section className="list-toolbar">
                       <div
@@ -1391,4 +1487,8 @@ function App() {
     </>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
+createRoot(document.getElementById("root")!).render(
+  <ErrorBoundary>
+    <App />
+  </ErrorBoundary>,
+);

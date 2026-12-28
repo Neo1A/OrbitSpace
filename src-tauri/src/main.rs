@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod cloud;
 #[cfg(windows)]
 mod admin;
 #[cfg(windows)]
@@ -48,6 +49,7 @@ impl Session {
         {
             *slot = None;
             self.remote.store(false, Ordering::Release);
+            app.state::<cloud::Cloud>().invalidate();
             let _ = app.emit("admin-disconnected", ());
         }
         "管理员扫描进程已断开，请重新授权并扫描".into()
@@ -68,8 +70,25 @@ fn cancel(state: State<'_, Session>, job: u32) {
     }
     state.stop.store(true, Ordering::Relaxed)
 }
+#[derive(serde::Serialize)]
+struct DesktopPage {
+    #[serde(flatten)]
+    page: Page,
+    token: u64,
+}
 #[tauri::command]
 async fn page(
+    app: tauri::AppHandle,
+    state: State<'_, Session>,
+    cloud: State<'_, cloud::Cloud>,
+    id: usize, offset: usize, filter: String, kind: String, sort: String, asc: bool,
+) -> Result<DesktopPage, String> {
+    let token = cloud.invalidate();
+    let page = read_page(app,state,id,offset,filter,kind,sort,asc).await?;
+    cloud.remember(token,&page);
+    Ok(DesktopPage {page,token})
+}
+async fn read_page(
     app: tauri::AppHandle,
     state: State<'_, Session>,
     id: usize,
@@ -109,6 +128,7 @@ async fn start(app: tauri::AppHandle, path: String, bulk: bool, job: u32) -> Res
         }
         state.stop.store(false, Ordering::Relaxed);
         *busy = Some(job);
+        app.state::<cloud::Cloud>().invalidate();
     }
     let handle = app.clone();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
@@ -179,7 +199,12 @@ fn main() {
             }
         })
         .manage(Session::default())
+        .manage(cloud::Cloud::default())
         .invoke_handler(tauri::generate_handler![
+            cloud::cloud_preview,
+            cloud::cloud_login,
+            cloud::cloud_send,
+            cloud::cloud_logout,
             disks,
             shortcuts,
             start,
