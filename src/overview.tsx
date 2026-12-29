@@ -1,15 +1,5 @@
-import { memo, useEffect, useState, useLayoutEffect, useRef } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import {
-  ArrowUpRight,
-  Check,
-  Download,
-  FileText,
-  HardDrive,
-  Image,
-  Monitor,
-  FolderOpen,
-} from "lucide-react";
+import { memo, useState, useLayoutEffect, useRef } from "react";
+import { HardDrive } from "lucide-react";
 import type { Disk, T } from "./ui";
 import { fmt, pct } from "./usage";
 
@@ -52,7 +42,7 @@ const Readout = memo(function Readout({ value }: { value: string }) {
   );
 });
 
-function Capacity({ drive, t }: { drive?: Disk; t: T }) {
+export function Overview({ drive, t }: { drive?: Disk; t: T }) {
   const [pinned, setPinned] = useState<Slice>("used");
   const [highlight, setHighlight] = useState<Slice>();
   const selected = highlight ?? pinned;
@@ -126,21 +116,13 @@ function Capacity({ drive, t }: { drive?: Disk; t: T }) {
               <stop offset="1" stopColor="var(--indigo)" />
             </linearGradient>
           </defs>
-          {Array.from({ length: 120 }, (_, i) => (
-            <path
-              key={i}
-              transform={"rotate(" + i * 3 + " 140 140)"}
-              stroke={i % 10 ? "var(--line)" : "var(--text-subtle)"}
-              d={i % 10 ? "M140 7v4" : "M140 3v9"}
-            />
-          ))}
           <circle
             cx="140"
             cy="140"
             r="109"
             className="capacity-free"
             stroke="var(--track)"
-            strokeWidth="18"
+            strokeWidth="22"
             fill="none"
           />
           {ratio > 0 && (
@@ -153,7 +135,7 @@ function Capacity({ drive, t }: { drive?: Disk; t: T }) {
                 className="capacity-used"
                 stroke="url(#spectrum)"
                 fill="none"
-                strokeWidth="18"
+                strokeWidth="22"
                 strokeDasharray="100 100"
                 strokeDashoffset={100 - ratio * 100}
                 transform="rotate(-90 140 140)"
@@ -171,10 +153,8 @@ function Capacity({ drive, t }: { drive?: Disk; t: T }) {
               />
             </>
           )}
-          <circle cx="140" cy="140" r="88" stroke="var(--line)" fill="none" />
         </svg>
         <span className="capacity-readout">
-          <HardDrive size={22} />
           <strong>
             <Readout value={drive ? pct(share) : "—"} />
           </strong>
@@ -184,6 +164,12 @@ function Capacity({ drive, t }: { drive?: Disk; t: T }) {
         </span>
       </button>
       <div className="capacity-info">
+        <h2>
+          <HardDrive size={19} />
+          {drive
+            ? drive.path
+            : t("选择磁盘或输入路径", "Choose a drive or enter a path")}
+        </h2>
         <button className="free-space" {...bind("free")}>
           <span className="free-title">
             <i />
@@ -209,75 +195,5 @@ function Capacity({ drive, t }: { drive?: Disk; t: T }) {
         </div>
       </div>
     </section>
-  );
-}
-
-export function Overview({
-  drive,
-  path,
-  t,
-  select,
-  focus,
-}: {
-  drive?: Disk;
-  path: string;
-  t: T;
-  select: (s: string) => void;
-  focus: () => void;
-}) {
-  const [paths, setPaths] = useState<string[]>([]);
-  useEffect(() => {
-    invoke<string[]>("shortcuts")
-      .then(setPaths)
-      .catch(() => setPaths([]));
-  }, []);
-  const labels = [
-    t("下载", "Downloads"),
-    t("桌面", "Desktop"),
-    t("文档", "Documents"),
-    t("图片", "Pictures"),
-  ];
-  return (
-    <div className="overview">
-      <div className="overview-heading">
-        <h1>{t("磁盘概览", "Storage overview")}</h1>
-        <span>
-          {t("所选磁盘", "Selected drive")} <b>{drive?.path ?? "—"}</b>
-        </span>
-      </div>
-      <Capacity drive={drive} t={t} />
-      <div className="overview-heading">
-        <h2>{t("常用目录", "Quick locations")}</h2>
-        <button onClick={focus}>
-          <FolderOpen size={16} />
-          {t("输入其他路径", "Enter a path")}
-        </button>
-      </div>
-      <div className="quick">
-        {[Download, Monitor, FileText, Image].map((Icon, i) => (
-          <button
-            key={i}
-            disabled={!paths[i]}
-            title={paths[i]}
-            aria-pressed={!!paths[i] && path === paths[i]}
-            onClick={() => select(paths[i])}
-          >
-            <Icon size={20} />
-            {labels[i]}
-            {paths[i] && path === paths[i] ? (
-              <Check size={16} className="path-confirm" />
-            ) : (
-              <ArrowUpRight size={14} />
-            )}
-          </button>
-        ))}
-      </div>
-      <p>
-        {t(
-          "选择目录后，点击顶部「开始扫描」。扫描只读取文件信息。",
-          "Choose a folder, then click Scan above. Only file metadata is read.",
-        )}
-      </p>
-    </div>
   );
 }

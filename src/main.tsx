@@ -1,4 +1,7 @@
-import { CloudPanel } from "./cloud";
+import { AnalysisPanel } from "./analysis";
+import { SearchPanel } from "./search";
+import { UsageView, ViewPicker, initialShape } from "./usage-view";
+import { Sidebar } from "./sidebar";
 import {
   Component,
   useCallback,
@@ -10,11 +13,15 @@ import {
   type ReactNode,
 } from "react";
 import { createRoot } from "react-dom/client";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { useAdmin, useDisks, useDirectoryPage, useScan } from "./scan-hooks";
 import {
-  ShieldCheck,
-  ShieldPlus,
+  PanelLeft,
+  ArrowUp,
+  ScanLine,
+  Info,
+  History,
+  Activity,
+  LockKeyhole,
   GripVertical,
   Folder,
   ChevronLeft,
@@ -25,18 +32,11 @@ import {
   X,
   HardDrive,
 } from "lucide-react";
-import {
-  Metric,
-  useHighlight,
-  type Disk,
-  type Page,
-  type Stats,
-  type T,
-} from "./ui";
+import { Metric, useHighlight, type Page, type T } from "./ui";
 import "./style.css";
 import "./workspace.css";
 import { Overview } from "./overview";
-import { Launch, OrbitMark } from "./launch";
+
 import {
   useDrawer,
   usePopover,
@@ -44,16 +44,10 @@ import {
   useSortMotion,
 } from "./motion";
 import "./launch.css";
-import {
-  Switch,
-  ScanButton,
-  Daylight,
-  RefreshDrives,
-  WindowControls,
-} from "./controls";
+import { Switch, ScanButton, WindowControls } from "./controls";
 import "./interactions.css";
 import "./distribution.css";
-import { fmt, pct } from "./usage";
+import { fmt } from "./usage";
 
 // Match the initial frame to the saved appearance before React mounts.
 document.documentElement.dataset.theme =
@@ -81,7 +75,6 @@ class ErrorBoundary extends Component<
           placeItems: "center",
           background: "var(--bg-canvas)",
           color: "var(--text-primary)",
-          fontFamily: "var(--font-ui)",
         }}
       >
         <div style={{ textAlign: "center", padding: 24 }}>
@@ -112,52 +105,44 @@ class ErrorBoundary extends Component<
 }
 function App() {
   const reduced = useReducedMotion();
-  const [launching, setLaunching] = useState(!reduced);
-  const mark = useRef<HTMLSpanElement>(null);
-  const finishLaunch = useCallback(() => setLaunching(false), []);
+  const [sidebarHidden, setSidebarHidden] = useState(
+    localStorage.sidebarHidden === "1",
+  );
   const [lang, setLang] = useState(+(localStorage.lang === "en")),
     [dark, setDark] = useState(localStorage.theme !== "light");
   const t: T = (zh, en) => (lang ? en : zh);
-  const [disks, setDisks] = useState<Disk[]>([]),
-    [path, setPath] = useState(""),
-    [fast, setFast] = useState(0);
-  const [root, setRoot] = useState(""),
-    [stats, setStats] = useState<Stats>(),
-    [page, setPage] = useState<Page>(),
-    [busy, setBusy] = useState(false),
-    [waiting, setWaiting] = useState(false),
-    [error, setError] = useState("");
-  const [admin, setAdmin] = useState<boolean>();
-  const [requesting, setRequesting] = useState(false);
-  const [adminNote, setAdminNote] = useState<
-    "cancel" | "enabled" | "disconnected" | "failed" | "release" | "unknown"
-  >();
-  useEffect(() => {
-    invoke<boolean>("is_elevated")
-      .then(setAdmin)
-      .catch(() => setAdminNote("unknown"));
-    const disconnect = listen("admin-disconnected", () => {
-      setAdmin(false);
-      setAdminNote("disconnected");
-    });
-    return () => {
-      disconnect.then((off) => off());
-    };
-  }, []);
-  async function enableAdmin() {
-    if (admin !== false || requesting || busy) return;
-    setRequesting(true);
-    setAdminNote(undefined);
-    try {
-      const granted = await invoke<boolean>("enable_admin");
-      setAdmin(granted);
-      setAdminNote(granted ? "enabled" : "cancel");
-    } catch (error) {
-      setAdminNote(error === "release_only" ? "release" : "failed");
-    } finally {
-      setRequesting(false);
+  const [fast, setFast] = useState(0);
+  const [root, setRoot] = useState("");
+  const [page, setPage] = useState<Page>();
+  const [error, setError] = useState("");
+  const { disks, path, setPath, refresh, refreshing, refreshed } =
+    useDisks(setError);
+  const {
+    busy,
+    waiting,
+    stats,
+    reportId,
+    active,
+    disconnect,
+    scan,
+    cancel,
+    lost,
+  } = useScan();
+  const access = useAdmin(busy, (report) => {
+    if (disconnect(report)) {
+      setPage(undefined);
+      setHome(true);
+      setFast(0);
+      history.current.clear();
+      setError(
+        t(
+          "管理员扫描报告已失效，请重新普通扫描",
+          "Admin report expired. Run a standard scan.",
+        ),
+      );
     }
-  }
+  });
+  const { requesting } = access;
   const [id, setId] = useState(0),
     [offset, setOffset] = useState(0),
     [filter, setFilter] = useState(""),
@@ -169,24 +154,12 @@ function App() {
     [help, setHelp] = useState(false);
   const address = useRef<HTMLInputElement>(null),
     search = useRef<HTMLInputElement>(null),
-    canvas = useRef<HTMLDivElement>(null),
-    active = useRef(false);
-  const [refreshed, setRefreshed] = useState(0);
-  const [loading, setLoading] = useState(false),
-    [refreshing, setRefreshing] = useState(false);
-  const job = useRef(0),
-    // Job whose final result (or failure) is already applied; late progress
-    // events for it must not overwrite the settled stats.
-    settled = useRef(0),
-    lastFilter = useRef(""),
-    direction = useRef<"up" | "down" | "enter" | null>(null),
+    canvas = useRef<HTMLDivElement>(null);
+  const direction = useRef<"up" | "down" | "enter" | null>(null),
     rowMotion = useRef<Animation | null>(null),
     pendingFocus = useRef<number | "first" | null>(null),
     resultScroll = useRef(0),
     crumbs = useRef<HTMLElement>(null);
-  const drive = disks.find((d) =>
-    path.toUpperCase().startsWith(d.path.toUpperCase()),
-  );
   const history = useRef(
     new Map<
       number,
@@ -204,63 +177,60 @@ function App() {
   const measureSort = useSortMotion(canvas, page);
   const sorting = useRef(false);
   const [home, setHome] = useState(false);
-  const [viz, setViz] = useState<"orbit" | "ring">(() =>
-    localStorage.viz === "ring" ? "ring" : "orbit",
+  const trail = useRef<{ back: number[]; forward: number[] }>({
+    back: [],
+    forward: [],
+  });
+  const [shape, setShape] = useState(initialShape);
+  const [whole, setWhole] = useState(
+    () =>
+      localStorage.usageScope === "all" ||
+      (!localStorage.usageScope && localStorage.viz === "whole"),
   );
   const rows = page?.items ?? [],
     here = page?.here,
     preview = home || (!stats && !busy);
+  const location = preview ? path : root;
+  const drive = disks.find((d) =>
+    location
+      .replaceAll("/", "\\")
+      .toUpperCase()
+      .startsWith(d.path.toUpperCase()),
+  );
+  const chartRows = whole ? (page?.largest ?? rows) : rows;
   const max = Math.max(0, Math.ceil((page?.total ?? 0) / 100) - 1) * 100;
-  const awaitingAllocation = busy && stats?.mode.includes("读取");
-  const allocated = awaitingAllocation ? undefined : (here?.allocated ?? stats?.allocated);
-  const logical = here?.logical ?? stats?.logical;
-  const { body, distribution, orbit, tip, reset } = useHighlight(
+  const { body, hover, highlight, navigate, reset } = useHighlight(
     rows,
     here?.allocated ?? 0,
     t,
     go,
     filter,
+    chartRows,
   );
   const fallback = stats?.mode.includes("回退"),
     indexed = stats?.mode.includes("快速树");
   const mode = fallback
     ? t("已回退至普通", "Standard fallback")
     : stats?.mode.includes("USN")
-      ? t(stats.mode.replace("NTFS 快速树 · ", ""), stats.mode.replace("NTFS 快速树 · ", "").replace("建库","build").replace("恢复","restore").replace("增量","update").replace("条变更","changes").replace("未持久化","save failed"))
-    : stats?.mode.includes("会话缓存")
-      ? t("快速树 · 缓存索引", "Fast tree · Cached index")
-      : indexed
-        ? t("快速树 · 实验性", "Fast tree · Beta")
-        : stats?.mode.includes("读取")
-          ? t("正在读取索引", "Reading index")
-          : !stats && fast
-            ? t("快速树 · 实验性", "Fast tree · Beta")
-            : t("普通扫描", "Standard");
-  function refresh(manual = false) {
-    setRefreshing(true);
-    invoke<Disk[]>("disks")
-      .then((d) => {
-        setDisks(d);
-        if (manual) setRefreshed((n) => n + 1);
-        setPath((p) => p || d[0]?.path || "");
-      })
-      .catch((e) => setError(String(e)))
-      .finally(() => setRefreshing(false));
-  }
-  useEffect(() => {
-    refresh();
-    const sub = listen<[number, Stats]>("progress", (e) => {
-      if (
-        active.current &&
-        job.current === e.payload[0] &&
-        settled.current !== e.payload[0]
-      )
-        setStats(e.payload[1]);
-    });
-    return () => {
-      sub.then((off) => off());
-    };
-  }, []);
+      ? t(
+          stats.mode.replace("NTFS 快速树 · ", ""),
+          stats.mode
+            .replace("NTFS 快速树 · ", "")
+            .replace("建库", "build")
+            .replace("恢复", "restore")
+            .replace("增量", "update")
+            .replace("条变更", "changes")
+            .replace("未持久化", "save failed"),
+        )
+      : stats?.mode.includes("会话缓存")
+        ? t("快速树 · 缓存索引", "Fast tree · Cached index")
+        : indexed
+          ? t("快速树 · 实验性", "Fast tree · Beta")
+          : stats?.mode.includes("读取")
+            ? t("正在读取索引", "Reading index")
+            : !stats && fast
+              ? t("快速树 · 实验性", "Fast tree · Beta")
+              : t("普通扫描", "Standard");
   useLayoutEffect(() => {
     document.documentElement.lang = lang ? "en" : "zh-CN";
     localStorage.lang = lang ? "en" : "zh";
@@ -273,7 +243,14 @@ function App() {
     setKind(0);
     setOffset(0);
   }
-  function go(next: number) {
+  function travel(side: "back" | "forward") {
+    if (!page || loading || busy || preview) return;
+    const next = trail.current[side].pop();
+    if (next === undefined) return;
+    trail.current[side === "back" ? "forward" : "back"].push(page.here.id);
+    go(next, true);
+  }
+  function go(next: number, retrace = false) {
     if (!active.current && (loading || page?.here.id === next)) return;
     direction.current = active.current
       ? "enter"
@@ -294,6 +271,10 @@ function App() {
     }
     reset();
     if (!active.current && page && next !== page.here.id) {
+      if (!retrace) {
+        trail.current.back.push(page.here.id);
+        trail.current.forward = [];
+      }
       history.current.set(page.here.id, {
         filter,
         kind,
@@ -303,7 +284,7 @@ function App() {
         scroll: canvas.current?.scrollTop ?? 0,
       });
       const remembered =
-        direction.current === "up" && history.current.get(next);
+        (retrace || direction.current === "up") && history.current.get(next);
       if (remembered) {
         setFilter(remembered.filter);
         setKind(remembered.kind);
@@ -323,11 +304,10 @@ function App() {
   }
   useLayoutEffect(() => {
     if (crumbs.current) crumbs.current.scrollLeft = crumbs.current.scrollWidth;
-  }, [page?.here.id, preview]);
+  }, [page?.here.id, preview, sidebarHidden, lang]);
   useLayoutEffect(() => {
     if (reduced) {
       rowMotion.current?.cancel();
-      setLaunching(false);
     }
   }, [reduced]);
   useLayoutEffect(() => {
@@ -349,8 +329,9 @@ function App() {
       const next =
         item?.querySelector<HTMLElement>(".row-name:enabled") ??
         item ??
-        area?.querySelector<HTMLElement>(".crumb.current");
+        crumbs.current?.querySelector<HTMLElement>(".crumb.current");
       next?.focus({ preventScroll: true });
+      if (row && !direction.current) row.scrollIntoView({ block: "nearest" });
     }
     const move = direction.current;
     direction.current = null;
@@ -380,119 +361,124 @@ function App() {
     setOffset(next);
     pendingScroll.current = 0;
   }
-  useEffect(() => {
-    if (!stats || busy || preview) {
+  const loading = useDirectoryPage(
+    {
+      reportId: busy || preview ? 0 : reportId,
+      id,
+      offset,
+      filter,
+      kind,
+      sort,
+      asc,
+    },
+    (next) => {
+      if (sorting.current && !direction.current) measureSort();
       sorting.current = false;
-      setLoading(false);
-      return;
+      setPage(next);
+      reset();
+    },
+    (message) => {
+      sorting.current = false;
+      setPage(undefined);
+      setError(message);
+    },
+  );
+  function setup(target?: string, focus = false) {
+    if (active.current) return;
+    reset();
+    if (!preview) {
+      resultScroll.current = canvas.current?.scrollTop ?? 0;
+      setHome(true);
     }
-    let live = true;
-    setLoading(true);
-    const delay = filter && filter !== lastFilter.current ? 140 : 0;
-    lastFilter.current = filter;
-    const timer = setTimeout(
-      () =>
-        invoke<Page>("page", {
-          id,
-          offset,
-          filter,
-          kind: ["all", "folder", "file", "issue"][kind],
-          sort,
-          asc,
-        })
-          .then((p) => {
-            if (live) {
-              if (sorting.current && !direction.current) measureSort();
-              sorting.current = false;
-              setPage(p);
-              reset();
-            }
-          })
-          .catch((e) => {
-            if (live) {
-              sorting.current = false;
-              setError(String(e));
-            }
-          })
-          .finally(() => {
-            if (live) setLoading(false);
-          }),
-      delay,
-    );
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [stats, busy, id, offset, filter, kind, sort, asc, preview]);
-  async function run() {
+    if (target !== undefined) {
+      setPath(target);
+      setError("");
+    }
+    if (focus)
+      requestAnimationFrame(() => {
+        address.current?.focus();
+        address.current?.select();
+      });
+  }
+  function returnToReport() {
+    if (!page) return;
+    pendingScroll.current = resultScroll.current;
+    direction.current = "enter";
+    setHome(false);
+    setError("");
+  }
+  async function run(directory?: string) {
     if (requesting) return;
     if (active.current) {
-      if (!waiting) {
-        setWaiting(true);
-        try {
-          await invoke("cancel", { job: job.current });
-        } catch (e) {
-          setWaiting(false);
-          setError(String(e));
-        }
+      try {
+        await cancel();
+      } catch (e) {
+        setError(String(e));
       }
       return;
     }
-    const target = path.trim().replaceAll("/", "\\");
+    const target = (directory ?? path).trim().replaceAll("/", "\\");
     if (!target) return;
-    const token = ++job.current;
     const previous = {
       root,
-      stats,
+      sort,
+      asc,
       page,
       id,
       offset,
       filter,
       kind,
       home,
-      scroll: canvas.current?.scrollTop ?? 0,
+      scroll: preview ? resultScroll.current : (canvas.current?.scrollTop ?? 0),
     };
     setHome(false);
-    active.current = true;
-    setBusy(true);
+    const pending = scan(target, !!fast);
     setError("");
     setRoot(target);
-    setStats(undefined);
     setPage(undefined);
     go(0);
     try {
-      const result = await invoke<Stats>("start", {
-        path: target,
-        bulk: !!fast,
-        job: token,
-      });
-      settled.current = token;
-      setStats(result);
+      await pending;
+      if (directory) setPath(directory);
+      trail.current = { back: [], forward: [] };
       history.current.clear();
       resultScroll.current = 0;
     } catch (e) {
-      settled.current = token;
+      if (reportId && lost.current === reportId) return;
       direction.current = null;
       pendingScroll.current = previous.scroll;
-      setStats(previous.stats);
+      setSort(previous.sort);
+      setAsc(previous.asc);
       setPage(previous.page);
       setId(previous.id);
       setRoot(previous.root);
       setOffset(previous.offset);
       setFilter(previous.filter);
       setKind(previous.kind);
-      setHome(previous.home);
+      setHome(!previous.page && previous.home);
       const cancelled = String(e).includes("已取消");
       setError(cancelled ? t("扫描已取消", "Scan cancelled") : String(e));
-    } finally {
-      active.current = false;
-      setBusy(false);
-      setWaiting(false);
     }
   }
   useEffect(() => {
     function key(e: KeyboardEvent) {
-      if (e.isComposing || e.defaultPrevented || document.querySelector("dialog.cloud-panel[open]")) return;
+      if (
+        document.querySelector("dialog[open]") ||
+        (e.target instanceof HTMLSelectElement && !e.ctrlKey)
+      )
+        return;
+      if (
+        !modal &&
+        !help &&
+        !preview &&
+        e.altKey &&
+        (e.key === "ArrowLeft" || e.key === "ArrowRight")
+      ) {
+        e.preventDefault();
+        travel(e.key === "ArrowLeft" ? "back" : "forward");
+        return;
+      }
+      if (e.isComposing || e.defaultPrevented) return;
       if ((modal || help) && e.key === "Tab") {
         const controls = document.querySelectorAll<HTMLElement>(
           ".drawer.open button:not([tabindex='-1']):enabled,.popover.open button:enabled",
@@ -513,7 +499,7 @@ function App() {
       if (e.key === "Escape") {
         if (modal) closeDrawer();
         else if (help) setHelp(false);
-        else if (tip) reset();
+        else if (preview && page) returnToReport();
         else if (!preview && !busy) clear();
         return;
       }
@@ -523,7 +509,11 @@ function App() {
         ["l", "f"].includes(e.key.toLowerCase())
       ) {
         e.preventDefault();
-        const field = e.key.toLowerCase() === "l" ? address : search;
+        if (e.key.toLowerCase() === "l") {
+          if (!busy) setup(undefined, true);
+          return;
+        }
+        const field = search;
         field.current?.focus();
         field.current?.select();
         return;
@@ -547,7 +537,6 @@ function App() {
         className={
           "sort-btn" + (sort === key ? " active" : "") + (asc ? " asc" : "")
         }
-        disabled={!page}
         onClick={() => {
           reset();
           sorting.current = true;
@@ -573,21 +562,12 @@ function App() {
       : undefined;
   const note =
     error ||
-    (waiting
-      ? t("正在取消扫描…", "Cancelling…")
-      : busy
-        ? mode
-        : fallback && !preview
-          ? t(
-              "索引不可用，已使用普通扫描",
-              "Index unavailable. Using standard scan.",
-            )
-          : fast && !/^\w:[\\/]$/.test(path)
-            ? t(
-                "快速树仅支持 NTFS 盘符根目录，其他路径使用普通扫描",
-                "Fast mode requires an NTFS drive root. Other paths use standard scan.",
-              )
-            : "");
+    (!preview && fallback
+      ? t(
+          "索引不可用，已使用普通扫描",
+          "Index unavailable. Using standard scan.",
+        )
+      : "");
   const drawerClose = useRef<HTMLButtonElement>(null);
   const helpButton = useRef<HTMLButtonElement>(null);
   const popover = usePopover(help, helpButton);
@@ -615,7 +595,6 @@ function App() {
       });
     }
   }, [help, modal]);
-  const diff = (logical ?? 0) - (allocated ?? 0);
   const chips = stats
     ? ([
         [stats.errors, "err", t("错误", "Errors"), 1],
@@ -623,307 +602,194 @@ function App() {
         [stats.skipped, "skip", t("跳过", "Skipped"), 2],
       ] as const)
     : [];
+  const elapsed = stats ? (stats.elapsed / 1000).toFixed(2) + " s" : "—";
+  const restored = stats?.mode.includes("USN 恢复");
+  const shortMode = mode.startsWith("USN ") ? mode.split(" · ")[0] : mode;
+  const timing = restored ? t("用时 ", " in ") : " · ";
+  const filtered = !!filter || kind !== 0;
   const diagnostics = [
     [t("扫描目标", "Scan target"), root || path],
-    [t("扫描模式", "Mode"), mode],
-    [t("文件", "Files"), stats?.files],
-    [t("目录", "Folders"), stats?.folders],
+    ...chips.map(([n, , label]) => [label, n]),
+    [t("文件", "Files"), stats?.files.toLocaleString()],
+    [t("目录", "Folders"), stats?.folders.toLocaleString()],
     [t("批量读取", "Batched"), stats?.batched],
     [t("索引命中", "Index hits"), stats?.verified],
     [t("命中目录", "Folders with hits"), stats?.indexed_dirs],
     [t("重复硬链接", "Duplicate links"), stats?.aliases],
   ];
+
+  const nextScan = t("新扫描", "New scan");
+  const sidebarLabel = sidebarHidden
+    ? t("显示侧栏", "Show sidebar")
+    : t("隐藏侧栏", "Hide sidebar");
   return (
     <>
-      <div className="ambient-bg" />
-      <div className="noise-layer" />
       <div
         className={
           "app" +
           (preview ? " home" : "") +
-          (launching && !reduced ? " launching" : "")
+          (sidebarHidden ? " no-sidebar" : "")
         }
         inert={modal || help}
       >
-        <aside className="rail">
-          <div className="brand" data-tauri-drag-region="">
-            <button
-              type="button"
-              className="brand-action"
-              onClick={() => setLaunching(true)}
-              disabled={reduced || busy}
-              aria-label={
-                reduced || busy
-                  ? "OrbitSpace"
-                  : t("重播 OrbitSpace 启动动画", "Replay OrbitSpace launch")
-              }
-              title={
-                reduced || busy
-                  ? "OrbitSpace"
-                  : t("重播启动动画", "Replay launch")
-              }
-            >
-              <span className="brand-mark" ref={mark}>
-                <OrbitMark />
-              </span>
-              <span className="brand-name">OrbitSpace</span>
-            </button>
-            <RefreshDrives
-              refresh={() => refresh(true)}
-              refreshing={refreshing}
-              success={refreshed}
-              t={t}
-            />
-          </div>
-          {page && (
-            <button
-              className="back-overview"
-              onClick={() => {
-                reset();
-                if (!home) {
-                  resultScroll.current = canvas.current?.scrollTop ?? 0;
-                  canvas.current?.scrollTo(0, 0);
-                } else {
-                  pendingScroll.current = resultScroll.current;
-                  direction.current = "enter";
-                }
-                setHome(!home);
-              }}
-            >
-              <HardDrive size={16} />
-              {home
-                ? t("返回扫描结果", "Back to results")
-                : t("磁盘概览", "Overview")}
-            </button>
-          )}
-          <div className="rail-head">
-            <div className="rail-title">
-              {t("下次扫描目标", "Next scan target")}
-            </div>
-            <div className="rail-sub">
-              {t("选择盘符填入路径", "Select a drive to fill the path")}
-            </div>
-          </div>
-          <div className="drive-list">
-            {disks.map((d) => {
-              const viewing =
-                !preview && root.toUpperCase().startsWith(d.path.toUpperCase());
-              const target = drive === d;
-              const used = d.total ? 1 - d.free / d.total : 0;
-              return (
-                <button
-                  key={d.path}
-                  aria-pressed={target}
-                  className={
-                    "drive-item" +
-                    (target ? " is-target" : "") +
-                    (viewing ? " is-viewing" : "")
-                  }
-                  onClick={() => {
-                    setError("");
-                    setPath(d.path);
-                  }}
-                >
-                  <span className="drive-view-bar" />
-                  <span className="drive-top">
-                    <span className="drive-letter">
-                      <HardDrive size={16} />
-                      {d.path}
-                    </span>
-                    <span className="drive-tags">
-                      {target && (
-                        <span className="micro-tag target">
-                          {t("目标", "Next")}
-                        </span>
-                      )}
-                      {viewing && (
-                        <span className="micro-tag viewing">
-                          {t("当前", "View")}
-                        </span>
-                      )}
-                    </span>
-                  </span>
-                  <span className="drive-meta num">
-                    <span>
-                      {fmt(d.free)} {t("可用", "free")}
-                    </span>
-                    <span>{pct(used)}</span>
-                  </span>
-                  <span className="drive-meter">
-                    <i style={{ transform: "scaleX(" + used + ")" }} />
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-          <div className="rail-legend">
-            <div className="legend-row">
-              <i className="legend-swatch-box" />
-              {t("蓝框　下次扫描目标", "Blue box · next scan")}
-            </div>
-            <div className="legend-row">
-              <i className="legend-swatch-bar" />
-              {t("光条　当前结果卷", "Left bar · current volume")}
-            </div>
-          </div>
-          <div className="rail-spacer" />
-          <div className="rail-footer">
-            <div className="env-badge">
-              {admin ? <ShieldCheck size={15} /> : <i className="env-dot" />}
-              {admin
-                ? t("管理员扫描 · 只读", "Admin scans · Read only")
-                : t("本地只读", "Local · Read only")}
-            </div>
-            {admin === false && (
-              <button
-                className="admin-launch"
-                type="button"
-                disabled={busy || requesting}
-                aria-busy={requesting}
-                onClick={enableAdmin}
-                title={
-                  busy
-                    ? t("请等待扫描完成", "Wait for the scan to finish")
-                    : t(
-                        "通过 Windows UAC 授权，本次会话的后续扫描将使用管理员权限",
-                        "Use Windows UAC for future scans in this session.",
-                      )
-                }
-              >
-                <ShieldPlus size={15} aria-hidden="true" />
-                {requesting
-                  ? t("等待授权…", "Waiting…")
-                  : t("启用管理员扫描", "Enable admin scans")}
-              </button>
-            )}
-            <div className="env-note" role="status">
-              {adminNote === "cancel"
-                ? t("已取消，当前权限未变", "Cancelled. Access unchanged.")
-                : adminNote === "enabled"
-                  ? t(
-                      "后续扫描生效，关闭应用后失效",
-                      "Applies to new scans until exit.",
-                    )
-                  : adminNote === "disconnected"
-                    ? t(
-                        "连接已断开，请重新授权",
-                        "Disconnected. Authorize again.",
-                      )
-                    : adminNote === "failed"
-                      ? t(
-                          "启动失败，请检查系统权限",
-                          "Launch failed. Check permissions.",
-                        )
-                      : adminNote === "release"
-                        ? t(
-                            "请使用正式构建申请权限",
-                            "Use a release build to elevate.",
-                          )
-                        : adminNote === "unknown"
-                          ? t("无法确认当前权限", "Access level unavailable.")
-                          : t(
-                              "不读取或修改文件内容",
-                              "No file content reads or edits",
-                            )}
-            </div>
-          </div>
-        </aside>
+        <Sidebar
+          {...access}
+          {...{
+            drive,
+            disks,
+            location,
+            busy,
+            t,
+            refresh,
+            refreshing,
+            refreshed,
+            dark,
+            lang,
+          }}
+          changeTheme={setDark}
+          changeLanguage={setLang}
+          select={setup}
+          hidden={sidebarHidden}
+        />
         <main className="main">
           <header className="topbar" data-tauri-drag-region="">
-            <div className="topbar-left">
-              <span className="kbd-hint">
-                <span className="kbd">Ctrl</span>
-                <span className="kbd">L</span>
-                {t("聚焦路径", "Path")}
-              </span>
-            </div>
-            <form
-              className="command-island"
-              onSubmit={(e) => {
-                e.preventDefault();
-                run();
+            <button
+              className="sidebar-toggle icon-button"
+              title={sidebarLabel}
+              aria-label={sidebarLabel}
+              aria-expanded={!sidebarHidden}
+              aria-controls="sidebar"
+              onClick={() => {
+                setSidebarHidden(!sidebarHidden);
+                localStorage.sidebarHidden = sidebarHidden ? "0" : "1";
               }}
             >
-              <Folder size={15} className="cmd-icon" />
-              <input
-                readOnly={busy}
-                title={path}
-                className="cmd-input"
-                ref={address}
-                value={path}
-                spellCheck={false}
-                aria-keyshortcuts="Control+L"
-                aria-label={t("扫描路径", "Target path")}
-                placeholder={t("输入完整路径", "Enter full path")}
-                onChange={(e) => {
-                  setPath(e.target.value);
-                  setError("");
-                }}
-              />
-              <Switch
-                name={t("扫描方式", "Scan mode")}
-                labels={[t("普通", "Normal"), t("快速树", "Fast tree")]}
-                value={fast}
-                change={setFast}
-                disabled={busy}
-              />
-              <ScanButton
-                t={t}
-                busy={busy}
-                waiting={waiting}
-                disabled={requesting || waiting || (!busy && !path.trim())}
-              />
-              {busy && (
-                <div
-                  className={
-                    "cmd-progress active" + (waiting ? " canceling" : "")
-                  }
-                  aria-hidden="true"
-                >
-                  <div className="cmd-progress-fill" />
+              <PanelLeft size={18} />
+            </button>
+            {preview || busy || !page ? (
+              <>
+                <h1 data-tauri-drag-region="">
+                  {preview
+                    ? t("磁盘概览", "Storage overview")
+                    : busy
+                      ? t("正在扫描", "Scanning")
+                      : t("扫描结果", "Scan results")}
+                </h1>
+                {preview && page && (
+                  <button
+                    className="back-overview tool"
+                    onClick={returnToReport}
+                  >
+                    <History size={16} />
+                    {t("返回扫描结果", "Back to results")}
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                <div className="disk-nav">
+                  <button
+                    className="icon-button"
+                    aria-label={t("后退", "Back")}
+                    title={t("后退", "Back") + " (Alt+←)"}
+                    disabled={loading || !trail.current.back.length}
+                    onClick={() => travel("back")}
+                  >
+                    <ChevronLeft size={18} />
+                  </button>
+                  <button
+                    className="icon-button"
+                    aria-label={t("前进", "Forward")}
+                    title={t("前进", "Forward") + " (Alt+→)"}
+                    disabled={loading || !trail.current.forward.length}
+                    onClick={() => travel("forward")}
+                  >
+                    <ChevronRight size={18} />
+                  </button>
+                  <button
+                    className="icon-button up-btn"
+                    aria-label={t("上一级", "Up one level")}
+                    title={t("上一级", "Up one level") + " (Alt+↑)"}
+                    disabled={!here?.id || loading}
+                    onClick={() => here && go(here.parent)}
+                  >
+                    <ArrowUp size={16} />
+                  </button>
                 </div>
-              )}
-            </form>
-            <div className="topbar-right" data-tauri-drag-region="">
-              <Switch
-                name={t("语言", "Language")}
-                labels={["中", "EN"]}
-                value={lang}
-                change={setLang}
-              />
-              <Daylight dark={dark} change={setDark} t={t} />
-              <WindowControls t={t} />
-            </div>
+                <nav
+                  ref={crumbs}
+                  className="breadcrumbs"
+                  aria-label={t("当前路径", "Current path")}
+                  data-tauri-drag-region=""
+                >
+                  {page.crumbs.map((c, i) => (
+                    <Fragment key={c.id}>
+                      {i > 0 && (
+                        <ChevronRight className="crumb-sep" size={13} />
+                      )}
+                      <button
+                        className={
+                          "crumb" + (c.id === page.here.id ? " current" : "")
+                        }
+                        aria-current={
+                          c.id === page.here.id ? "location" : undefined
+                        }
+                        onClick={() => go(c.id)}
+                        title={c.name}
+                      >
+                        {c.name}
+                      </button>
+                    </Fragment>
+                  ))}
+                </nav>
+                <div className="report-tools">
+                  <div className="report-actions" inert={loading}>
+                    <AnalysisPanel
+                      key={"insights-" + page.queryId}
+                      page={page}
+                      t={t}
+                      go={go}
+                    />
+                    <SearchPanel
+                      key={"search-" + page.queryId}
+                      page={page}
+                      t={t}
+                      go={go}
+                      rescan={run}
+                    />
+                  </div>
+                  <button
+                    className="new-scan tool"
+                    title={nextScan + " (Ctrl+L)"}
+                    onClick={() => setup(undefined, true)}
+                  >
+                    <ScanLine size={16} />
+                    {nextScan}
+                  </button>
+                </div>
+              </>
+            )}
+            <WindowControls t={t} />
           </header>
-          {(!preview || error || fast === 1) && (
+          {note && !busy && (
             <div className="status-slot" role="status">
-              {note && (
-                <div
-                  className={
-                    "status-pill" + (error || fallback || !busy ? " amber" : "")
-                  }
-                >
-                  <i className="status-dot" />
-                  <span className="status-pill-text" title={note}>
-                    {note}
-                  </span>
-                  {error ? (
-                    <button
-                      aria-label={t("关闭", "Close")}
-                      onClick={() => setError("")}
-                    >
-                      <X size={13} />
-                    </button>
-                  ) : (
-                    <button
-                      className="status-pill-cta"
-                      onClick={() => setTab(0)}
-                    >
-                      {t("诊断详情", "Details")}
-                    </button>
-                  )}
-                </div>
-              )}
+              <div className="status-pill">
+                <Info size={15} />
+                <span className="status-pill-text">{note}</span>
+                {error ? (
+                  <button
+                    className="icon-button"
+                    aria-label={t("关闭", "Close")}
+                    onClick={() => setError("")}
+                  >
+                    <X size={14} />
+                  </button>
+                ) : (
+                  <button onClick={() => setTab(0)}>
+                    {t("诊断详情", "Details")}
+                  </button>
+                )}
+              </div>
             </div>
           )}
           <div
@@ -934,402 +800,390 @@ function App() {
               reset();
             }}
           >
-            <div className="canvas-inner">
-              {preview ? (
-                <Overview
-                  drive={drive}
-                  path={path}
-                  t={t}
-                  select={(value) => {
-                    setPath(value);
-                    setError("");
+            {preview ? (
+              <div className="start-pane">
+                <Overview drive={drive} t={t} />
+                <form
+                  className="command-island"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    run();
                   }}
-                  focus={() => {
-                    address.current?.focus();
-                    address.current?.select();
-                  }}
-                />
-              ) : (
-                <>
-                  <section className="hero">
-                    <div className="crumb-bar">
-                      <nav ref={crumbs} className="breadcrumbs">
-                        <button
-                          className="up-btn"
-                          title="Alt + ↑"
-                          disabled={!here?.id}
-                          onClick={() => here && go(here.parent)}
-                        >
-                          <ChevronLeft size={15} />
-                        </button>
-                        {page ? (
-                          page.crumbs.map((c, i) => (
-                            <Fragment key={c.id}>
-                              {i > 0 && <span className="crumb-sep">/</span>}
-                              <button
-                                className={
-                                  "crumb" + (c.id === id ? " current" : "")
-                                }
-                                aria-current={
-                                  c.id === id ? "location" : undefined
-                                }
-                                onClick={() => go(c.id)}
-                                title={c.name}
-                              >
-                                {c.name}
-                              </button>
-                            </Fragment>
-                          ))
-                        ) : (
-                          <span className="crumb current">
-                            {root || path || "—"}
-                          </span>
-                        )}
-                      </nav>
-                      {page && !busy && !loading && <CloudPanel key={page.token} page={page} en={!!lang} />}
-                      <span className="state-meta">
-                        {stats
-                          ? t("耗时 ", "Elapsed ") +
-                            (stats.elapsed / 1000).toFixed(2) +
-                            " s"
-                          : busy
-                            ? t("正在扫描…", "Scanning…")
-                            : t("正在汇总…", "Loading…")}
-                      </span>
-                    </div>
-                    <div className="hero-metrics">
-                      <div className="metric-primary-group">
-                        <div className="metric-block">
-                          <div className="metric-label">
-                            {t("实际分配空间", "Allocated space")}
-                            <button
-                              aria-label={t("统计口径", "Accounting rules")}
-                              ref={helpButton}
-                              className="help-btn"
-                              aria-haspopup="dialog"
-                              aria-expanded={help}
-                              onClick={() => {
-                                origin.current = helpButton.current;
-                                reset();
-                                setHelp(true);
-                              }}
-                            >
-                              ?
-                            </button>
-                          </div>
-                          <Metric n={allocated} big />
-                        </div>
-                        <div className="metric-block">
-                          <div className="metric-label">
-                            {t("逻辑长度", "Logical size")}
-                          </div>
-                          <Metric n={logical} />
-                          <div className="metric-delta">
-                            {busy
-                              ? t("实时统计中", "Live totals")
-                              : diff
-                                ? t("逻辑长度与分配相差 ", "Difference ") +
-                                  fmt(Math.abs(diff))
-                                : t(
-                                    "实际分配与逻辑长度一致",
-                                    "Same as allocation",
-                                  )}
-                          </div>
-                        </div>
-                      </div>
-                      <div className="hero-pills">
-                        {stats && (
-                          <button
-                            className="stat-chip"
-                            onClick={() => setTab(0)}
-                          >
-                            {t("总目录", "All folders")}{" "}
-                            {stats.folders.toLocaleString()}
-                          </button>
-                        )}
-                        {stats && (
-                          <button
-                            className="stat-chip"
-                            onClick={() => setTab(0)}
-                          >
-                            {(here?.files ?? stats.files).toLocaleString()}{" "}
-                            {t("文件", "files")}
-                          </button>
-                        )}
-                        {chips.map(([n, cls, label, index]) =>
-                          n > 0 ? (
-                            <button
-                              key={cls}
-                              className={"stat-chip " + cls}
-                              title={t("本次扫描合计", "Scan total")}
-                              onClick={() => setTab(index)}
-                            >
-                              <i className="dot" />
-                              {label} {n}
-                            </button>
-                          ) : null,
-                        )}
-                      </div>
-                    </div>
-                  </section>
-
-                  {page && (
-                    <>
-                      <div
-                        className="viz-switch"
-                        role="group"
-                        aria-label={t("分布视图", "Usage view")}
-                      >
-                        {(
-                          [
-                            ["orbit", t("轨道星图", "Orbit map")],
-                            ["ring", t("环图", "Ring")],
-                          ] as const
-                        ).map(([value, label]) => (
-                          <button
-                            key={value}
-                            type="button"
-                            aria-pressed={viz === value}
-                            onClick={() => {
-                              reset();
-                              setViz(value);
-                              localStorage.viz = value;
-                            }}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                      {viz === "orbit" ? orbit : distribution}
-                    </>
-                  )}
-                  {page && (
-                    <section className="list-toolbar">
-                      <div
-                        className={
-                          "search-wrap" +
-                          (filter ? " has-filter" : "") +
-                          (loading && filter ? " is-searching" : "")
-                        }
-                      >
-                        <Search size={15} />
-                        <input
-                          ref={search}
-                          disabled={!page}
-                          aria-label={t("过滤当前目录", "Filter directory")}
-                          className="search-input"
-                          placeholder={t("过滤当前目录…", "Filter directory…")}
-                          aria-keyshortcuts="Control+F"
-                          value={filter}
-                          onChange={(e) => {
-                            setFilter(e.target.value);
-                            setOffset(0);
-                          }}
-                        />
-                        {filter ? (
-                          <span className="search-count" key={page.total}>
-                            {loading ? "…" : page.total.toLocaleString()}
-                          </span>
-                        ) : (
-                          <kbd className="search-hotkey">Ctrl F</kbd>
-                        )}
-                        {filter && (
-                          <button
-                            aria-label={t("清除搜索", "Clear search")}
-                            className="search-clear show"
-                            onClick={() => {
-                              setFilter("");
-                              setOffset(0);
-                              search.current?.focus();
-                            }}
-                          >
-                            <X size={14} />
-                          </button>
-                        )}
-                      </div>
-                      <Switch
-                        name={t("条目类型", "Entry type")}
-                        labels={[
-                          t("全部", "All"),
-                          t("文件夹", "Folders"),
-                          t("文件", "Files"),
-                          t("异常", "Issues"),
-                        ]}
-                        value={kind}
-                        disabled={!page}
-                        change={(n) => {
-                          setKind(n);
-                          setOffset(0);
+                >
+                  <div className="setup-heading">
+                    <label htmlFor="scan-path">
+                      {t("扫描位置", "Scan location")}
+                    </label>
+                    <Switch
+                      name={t("扫描方式", "Scan mode")}
+                      labels={[t("普通", "Standard"), t("快速树", "Fast tree")]}
+                      value={fast}
+                      change={setFast}
+                    />
+                  </div>
+                  <div className="scan-form">
+                    <div className="path-field">
+                      <Folder size={17} />
+                      <input
+                        id="scan-path"
+                        title={path}
+                        className="cmd-input"
+                        ref={address}
+                        value={path}
+                        spellCheck={false}
+                        aria-keyshortcuts="Control+L"
+                        aria-label={t("扫描路径", "Target path")}
+                        placeholder={t("输入完整路径", "Enter a path")}
+                        onChange={(e) => {
+                          setPath(e.target.value);
+                          setError("");
                         }}
                       />
-                    </section>
-                  )}
-                  <section aria-busy={loading} className="stream-wrap">
-                    {page && (
-                      <table
-                        className="stream-table"
-                        aria-label={t("目录条目", "Directory entries")}
-                      >
-                        <thead>
-                          <tr>
-                            <th
-                              className="col-name"
-                              aria-sort={sortOrder("name")}
-                            >
-                              {head("name", t("名称", "Name"))}
-                            </th>
-                            <th className="col-share">
-                              {t("占目录比", "Share")}
-                            </th>
-                            <th
-                              className="col-alloc num-col"
-                              aria-sort={sortOrder("allocated")}
-                            >
-                              {head("allocated", t("实际分配", "Allocated"))}
-                            </th>
-                            <th
-                              className="col-logic num-col"
-                              aria-sort={sortOrder("logical")}
-                            >
-                              {head("logical", t("逻辑长度", "Logical"))}
-                            </th>
-                            <th className="col-state num-col">
-                              {t("状态 / 文件", "Status / Files")}
-                            </th>
-                          </tr>
-                        </thead>
-                        {body}
-                      </table>
-                    )}
-                    {!rows.length && (
-                      <div className="empty-state">
-                        {busy ? (
-                          <div
-                            className={
-                              "scan-activity" + (waiting ? " stopping" : "")
-                            }
-                            aria-hidden="true"
-                          >
-                            <HardDrive size={26} />
-                            <svg viewBox="0 0 80 80" fill="none">
-                              <circle
-                                cx="40"
-                                cy="40"
-                                r="35"
-                                stroke="var(--line)"
-                                pathLength="60"
-                                strokeDasharray=".2 .8"
-                                strokeWidth="4"
-                              />
-                              <g>
-                                <circle
-                                  cx="40"
-                                  cy="40"
-                                  r="29"
-                                  stroke="currentColor"
-                                  strokeLinecap="round"
-                                  strokeWidth="2"
-                                  pathLength="100"
-                                  strokeDasharray="25 75"
-                                />
-                                <circle
-                                  cx="40"
-                                  cy="69"
-                                  r="3.5"
-                                  fill="var(--mint)"
-                                />
-                              </g>
-                            </svg>
-                          </div>
-                        ) : (
-                          <HardDrive size={25} style={{ margin: "auto" }} />
+                      <kbd>Ctrl L</kbd>
+                    </div>
+                    <ScanButton
+                      t={t}
+                      busy={false}
+                      waiting={false}
+                      disabled={requesting || !path.trim()}
+                    />
+                  </div>
+                  <p className="scan-hint">
+                    <LockKeyhole size={13} />
+                    {fast
+                      ? t(
+                          "快速树适用于 NTFS 整盘扫描。索引不可用时会自动切换到普通扫描。",
+                          "For NTFS drives. Standard scanning takes over when the index is unavailable.",
+                        )
+                      : t(
+                          "本地只读扫描，仅访问文件信息。",
+                          "Read-only scan of local file metadata.",
                         )}
-                        <p>
-                          {waiting
-                            ? t("正在停止扫描…", "Stopping the scan…")
-                            : busy
-                              ? t("正在读取目录…", "Reading directories…")
-                              : !page
-                                ? t("正在汇总…", "Loading…")
-                                : filter || kind
-                                  ? t(
-                                      "当前条件下无匹配条目",
-                                      "No matching items",
-                                    )
-                                  : t("没有可显示的条目", "No items to show")}
-                        </p>
-                        {page && (filter || kind) ? (
-                          <button className="ghost-btn" onClick={clear}>
-                            {t("清除筛选条件", "Reset filters")}
-                          </button>
-                        ) : null}
+                  </p>
+                </form>
+              </div>
+            ) : busy || !page ? (
+              <div className="progress-view" role="status">
+                <div className={"scan-activity" + (waiting ? " stopping" : "")}>
+                  <HardDrive size={26} />
+                </div>
+                <h2>
+                  {waiting
+                    ? t("正在停止扫描…", "Stopping…")
+                    : busy
+                      ? mode
+                      : t("正在汇总…", "Preparing results…")}
+                </h2>
+                <p className="progress-path" title={root}>
+                  {root}
+                </p>
+                {stats && (
+                  <p>
+                    {stats.folders.toLocaleString()} {t("个目录", "folders")} ·{" "}
+                    {stats.files.toLocaleString()} {t("个文件", "files")} ·{" "}
+                    {elapsed}
+                  </p>
+                )}
+                {busy && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      run();
+                    }}
+                  >
+                    <ScanButton
+                      t={t}
+                      busy={busy}
+                      waiting={waiting}
+                      disabled={waiting}
+                    />
+                  </form>
+                )}
+                {!busy && error && (
+                  <button
+                    className="new-scan tool"
+                    onClick={() => setup(undefined, true)}
+                  >
+                    {nextScan}
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="canvas-inner">
+                <section
+                  className="folder-summary"
+                  aria-label={t("当前目录统计", "Current folder totals")}
+                >
+                  <div className="summary-line">
+                    <div className="current-figures">
+                      <div className="current-size">
+                        <Metric n={page.here.allocated} />
+                        <span>{t("当前目录分配", "Folder allocation")}</span>
                       </div>
+                      <div className="folder-details">
+                        <span>
+                          {t("逻辑长度", "Logical")}{" "}
+                          <b>{fmt(page.here.logical)}</b>
+                        </span>
+                        <span className="folder-count">
+                          {page.here.files.toLocaleString()}{" "}
+                          {t(
+                            "个文件 · 含子目录",
+                            page.here.files === 1
+                              ? "file · incl. subfolders"
+                              : "files · incl. subfolders",
+                          )}
+                        </span>
+                        <button
+                          aria-label={t("统计口径", "Accounting rules")}
+                          ref={helpButton}
+                          className="help-btn icon-button"
+                          aria-haspopup="dialog"
+                          aria-expanded={help}
+                          title={t("统计口径", "Accounting rules")}
+                          onClick={() => {
+                            origin.current = helpButton.current;
+                            reset();
+                            setHelp(true);
+                          }}
+                        >
+                          <Info size={15} />
+                        </button>
+                      </div>
+                    </div>
+                    <ViewPicker
+                      t={t}
+                      shape={shape}
+                      whole={whole}
+                      setShape={(v) => {
+                        reset();
+                        setShape(v);
+                        localStorage.usageView = v;
+                      }}
+                      setWhole={(v) => {
+                        reset();
+                        setWhole(v);
+                        localStorage.usageScope = v ? "all" : "page";
+                      }}
+                    />
+                  </div>
+                  <UsageView
+                    t={t}
+                    rows={chartRows}
+                    total={page.here.allocated}
+                    shape={shape}
+                    whole={whole}
+                    loading={loading}
+                    filtered={filtered}
+                    matches={page.total}
+                    active={hover}
+                    onHighlight={highlight}
+                    onLeave={reset}
+                    open={(row) => {
+                      if (loading) return;
+                      if (row.folder || rows.some((r) => r.id === row.id)) {
+                        navigate(row);
+                        return;
+                      }
+                      pendingFocus.current = row.id;
+                      clear();
+                      setSort("allocated");
+                      setAsc(false);
+                    }}
+                  />
+                </section>
+                <section className="list-toolbar">
+                  <div className="search-wrap">
+                    <Search size={15} />
+                    <input
+                      ref={search}
+                      aria-label={t("过滤当前目录", "Filter directory")}
+                      className="search-input"
+                      placeholder={t("过滤当前目录…", "Filter directory…")}
+                      aria-keyshortcuts="Control+F"
+                      value={filter}
+                      onChange={(e) => {
+                        setFilter(e.target.value);
+                        setOffset(0);
+                      }}
+                    />
+                    {filter ? (
+                      <span className="search-count" key={page.total}>
+                        {loading ? "…" : page.total.toLocaleString()}
+                      </span>
+                    ) : (
+                      <kbd className="search-hotkey">Ctrl F</kbd>
                     )}
-                  </section>
-                </>
-              )}
-            </div>
+                    {filter && (
+                      <button
+                        aria-label={t("清除搜索", "Clear search")}
+                        className="search-clear"
+                        onClick={() => {
+                          setFilter("");
+                          setOffset(0);
+                          search.current?.focus();
+                        }}
+                      >
+                        <X size={14} />
+                      </button>
+                    )}
+                  </div>
+                  <Switch
+                    name={t("条目类型", "Entry type")}
+                    labels={[
+                      t("全部", "All"),
+                      t("文件夹", "Folders"),
+                      t("文件", "Files"),
+                      t("异常", "Issues"),
+                    ]}
+                    value={kind}
+                    change={(n) => {
+                      setKind(n);
+                      setOffset(0);
+                    }}
+                  />
+                </section>
+                <section aria-busy={loading} className="stream-wrap">
+                  <table
+                    className="stream-table"
+                    aria-label={t("目录条目", "Directory entries")}
+                  >
+                    <thead>
+                      <tr>
+                        <th className="col-name" aria-sort={sortOrder("name")}>
+                          {head("name", t("名称", "Name"))}
+                        </th>
+                        <th className="col-share">{t("目录占比", "Share")}</th>
+                        <th
+                          className="col-alloc num-col"
+                          aria-sort={sortOrder("allocated")}
+                        >
+                          {head("allocated", t("实际分配", "Allocated"))}
+                        </th>
+                        <th
+                          className="col-logic num-col"
+                          aria-sort={sortOrder("logical")}
+                        >
+                          {head("logical", t("逻辑长度", "Logical"))}
+                        </th>
+                        <th className="col-state num-col">
+                          {t("文件数", "Files")}
+                        </th>
+                      </tr>
+                    </thead>
+                    {body}
+                  </table>
+                  {!rows.length && (
+                    <div className="empty-state">
+                      <Folder size={24} />
+                      <p>
+                        {filtered
+                          ? t("没有匹配项", "No matches")
+                          : t("此目录为空", "This folder is empty")}
+                      </p>
+                      {filtered ? (
+                        <button className="ghost-btn" onClick={clear}>
+                          {t("清除筛选条件", "Reset filters")}
+                        </button>
+                      ) : null}
+                    </div>
+                  )}
+                </section>
+              </div>
+            )}
           </div>
-          {!preview && page && (
-            <div className="dock-wrap">
-              <div className="dock">
+          {!preview && page && stats && (
+            <footer className="report-footer">
+              <div
+                className="scan-summary"
+                aria-label={t("本次扫描合计", "Scan totals")}
+              >
                 <button
-                  aria-label={t("首页", "First")}
-                  className="dock-btn"
-                  disabled={!offset}
-                  onClick={() => turn(0)}
-                >
-                  <ChevronsLeft size={15} />
-                </button>
-                <button
-                  aria-label={t("上一页", "Previous")}
-                  className="dock-btn"
-                  disabled={!offset}
-                  onClick={() => turn(offset - 100)}
-                >
-                  <ChevronLeft size={15} />
-                </button>
-                <span className="dock-page num">
-                  {offset / 100 + 1} / {max / 100 + 1}
-                </span>
-                <button
-                  aria-label={t("下一页", "Next")}
-                  className="dock-btn"
-                  disabled={offset >= max}
-                  onClick={() => turn(offset + 100)}
-                >
-                  <ChevronRight size={15} />
-                </button>
-                <button
-                  aria-label={t("末页", "Last")}
-                  className="dock-btn"
-                  disabled={offset >= max}
-                  onClick={() => turn(max)}
-                >
-                  <ChevronsRight size={15} />
-                </button>
-                <span className="dock-sep" />
-                <span aria-live="polite" className="dock-meta num">
-                  {rows.length ? offset + 1 + "–" + (offset + rows.length) : 0}{" "}
-                  / {page?.total ?? 0} {t("项", "items")}
-                </span>
-                <span className="dock-sep" />
-                <button
-                  className={
-                    "dock-mode-btn" + (fallback || indexed ? " is-amber" : "")
+                  className="scan-overview"
+                  title={
+                    mode + " · " + t("查看本次扫描诊断", "View diagnostics")
                   }
                   onClick={() => setTab(0)}
                 >
-                  <i className="m-dot" />
-                  {mode}
+                  <Activity size={15} />
+                  <span>
+                    {shortMode}
+                    {timing}
+                    {elapsed}
+                  </span>
+                  <ChevronRight size={13} />
                 </button>
+                <div className="scan-totals">
+                  <span>{t("本次扫描", "Scan")}</span>
+                  {chips.map(([n, cls, label, index]) => (
+                    <button
+                      key={cls}
+                      className={"stat-chip " + (n ? cls : "")}
+                      onClick={() => setTab(index)}
+                      title={t(
+                        "本次扫描合计，点击查看诊断",
+                        "Scan totals · View diagnostics",
+                      )}
+                    >
+                      {!!n && <i className="dot" />}
+                      {label} {n.toLocaleString()}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
+              <div className="dock">
+                <span aria-live="polite" className="dock-meta">
+                  {max > 0 && rows.length > 0
+                    ? offset + 1 + "–" + (offset + rows.length) + " / "
+                    : ""}
+                  {page.total.toLocaleString()}{" "}
+                  {t("项", page.total === 1 ? "item" : "items")}
+                </span>
+                {max > 0 && (
+                  <>
+                    {" "}
+                    <button
+                      aria-label={t("首页", "First")}
+                      className="dock-btn icon-button"
+                      disabled={!offset}
+                      onClick={() => turn(0)}
+                    >
+                      <ChevronsLeft size={15} />
+                    </button>
+                    <button
+                      aria-label={t("上一页", "Previous")}
+                      className="dock-btn icon-button"
+                      disabled={!offset}
+                      onClick={() => turn(offset - 100)}
+                    >
+                      <ChevronLeft size={15} />
+                    </button>
+                    <span className="dock-page">
+                      {offset / 100 + 1} / {max / 100 + 1}
+                    </span>
+                    <button
+                      aria-label={t("下一页", "Next")}
+                      className="dock-btn icon-button"
+                      disabled={offset >= max}
+                      onClick={() => turn(offset + 100)}
+                    >
+                      <ChevronRight size={15} />
+                    </button>
+                    <button
+                      aria-label={t("末页", "Last")}
+                      className="dock-btn icon-button"
+                      disabled={offset >= max}
+                      onClick={() => turn(max)}
+                    >
+                      <ChevronsRight size={15} />
+                    </button>
+                  </>
+                )}
+              </div>
+            </footer>
           )}
         </main>
       </div>
-      {launching && !reduced && <Launch target={mark} finish={finishLaunch} />}
-      {!preview && !help && !modal && !loading && tip}
       {help && <div className="shield" onClick={() => setHelp(false)} />}
       <div
         ref={popover}
@@ -1348,7 +1202,22 @@ function App() {
           <X size={16} />
         </button>
         <h4>{t("统计口径", "Accounting rules")}</h4>
+        {here && here.logical !== here.allocated && (
+          <p className="size-difference">
+            {t(
+              "当前目录的逻辑长度与实际分配相差 ",
+              "Logical and allocated sizes differ by ",
+            )}
+            {fmt(Math.abs(here.logical - here.allocated))}
+          </p>
+        )}
         <ul>
+          <li>
+            {t(
+              "容量和文件数包含当前目录的全部子目录，不随列表筛选改变。",
+              "Folder usage and file count include all descendants, regardless of filters.",
+            )}
+          </li>
           <li>
             {t(
               "逻辑长度按路径累计；已识别硬链接的磁盘占用仅计一次。",
@@ -1390,7 +1259,9 @@ function App() {
       >
         <div ref={drawer.handle} className="drawer-head">
           <GripVertical size={17} aria-hidden="true" />
-          <h3>{t("扫描诊断与模式状态", "Scan diagnostics")}</h3>
+          <h3>
+            {t("本次扫描诊断 · 整个报告", "Scan diagnostics · Entire report")}
+          </h3>
           <button
             ref={drawerClose}
             className="drawer-close"
@@ -1414,20 +1285,30 @@ function App() {
         </div>
         <div className="drawer-body" key={tab}>
           {tab === 0 ? (
-            <div
-              className={"diag-card" + (fallback || indexed ? " amber" : "")}
-            >
-              <div className="diag-card-title">{mode}</div>
+            <div className="diag-card">
+              <div className="diag-card-title">
+                {mode} · {elapsed}
+              </div>
               <p>
-                {fallback
+                {restored
                   ? t(
-                      "索引不可用，已切换到普通扫描。请检查卷格式、路径和读取权限。",
-                      "Index unavailable. Check the volume format, path and permissions.",
+                      "本次使用 USN 恢复已有索引。显示的是本次恢复模式的总耗时，不是首次冷扫描耗时。",
+                      "This run restored a USN index. Elapsed time covers this run, not a cold scan.",
                     )
-                  : t(
-                      "管理员快速树使用 NTFS 变更日志更新目录索引。需要逐项重新枚举时，请选择普通扫描。",
-                      "Admin fast tree updates the index using the NTFS change journal. Choose Standard to enumerate every entry again.",
-                    )}
+                  : fallback
+                    ? t(
+                        "索引不可用，已切换到普通扫描。请检查卷格式、路径和读取权限。",
+                        "Index unavailable. Check the volume format, path and permissions.",
+                      )
+                    : !indexed
+                      ? t(
+                          "逐项读取目录和文件信息，未使用快速树索引。",
+                          "Files and folders enumerated without the fast tree index.",
+                        )
+                      : t(
+                          "管理员快速树使用 NTFS 变更日志更新目录索引。需要逐项重新枚举时，请选择普通扫描。",
+                          "Admin fast tree updates the index using the NTFS change journal. Choose Standard to enumerate every entry again.",
+                        )}
               </p>
               <div className="diag-kv">
                 {diagnostics.map(([k, v]) => (

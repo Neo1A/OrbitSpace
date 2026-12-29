@@ -14,6 +14,8 @@ import {
   X,
   RefreshCw,
   ScanLine,
+  Moon,
+  Sun,
   Square,
 } from "lucide-react";
 import { reducedMotion } from "./motion";
@@ -24,7 +26,7 @@ function segmentStyle({ left, right }: Box) {
   const scale = Math.max(1, right - left) / 32;
   return {
     transform: "translate3d(" + left + "px,0,0) scaleX(" + scale + ")",
-    borderRadius: 14 / scale + "px / 14px",
+    borderRadius: 6 / scale + "px / 6px",
   };
 }
 function glide(pill: HTMLElement, slot: HTMLElement, animate: boolean) {
@@ -272,15 +274,7 @@ export function Daylight({
         }
       }}
     >
-      <span className="sky" aria-hidden="true">
-        <span className="night-stars">
-          <i />
-          <i />
-          <i />
-        </span>
-        <span className="day-cloud" />
-        <span className="day-orb" />
-      </span>
+      {dark ? <Sun size={17} /> : <Moon size={17} />}
     </button>
   );
 }
@@ -348,25 +342,7 @@ export function ScanButton({
         "scan-btn" + (waiting ? " is-canceling" : busy ? " is-scanning" : "")
       }
       disabled={disabled}
-      onPointerDown={(e) => {
-        const b = e.currentTarget;
-        const r = b.getBoundingClientRect();
-        b.style.setProperty("--press-x", e.clientX - r.left + "px");
-        b.style.setProperty("--press-y", e.clientY - r.top + "px");
-        if (!reducedMotion.matches) {
-          const wave = b.querySelector(".press-wave")!;
-          wave.getAnimations().forEach((a) => a.cancel());
-          wave.animate(
-            [
-              { transform: "scale(.03)", opacity: 0.3 },
-              { transform: "scale(1)", opacity: 0 },
-            ],
-            { duration: 460, easing: "cubic-bezier(.1,.6,.25,1)" },
-          );
-        }
-      }}
     >
-      <span className="press-wave" aria-hidden="true" />
       <span
         className="scan-label"
         key={waiting ? "stopping" : busy ? "busy" : "ready"}

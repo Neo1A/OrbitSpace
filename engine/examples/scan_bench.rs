@@ -33,6 +33,7 @@ fn digest(report: &Report) -> u64 {
                 files,
                 parent,
                 flags,
+                ..
             } in page.items
             {
                 (id, name, folder, logical, allocated, files, parent, flags).hash(&mut hash);
@@ -48,6 +49,32 @@ fn digest(report: &Report) -> u64 {
     }
     assert_eq!(count, report.stats.files + report.stats.folders);
     hash.finish()
+}
+
+#[cfg(windows)]
+fn peak_bytes() -> std::io::Result<usize> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        size: u32,
+        faults: u32,
+        peak: usize,
+        other: [usize; 7],
+    }
+    #[link(name = "psapi")]
+    extern "system" {
+        fn GetProcessMemoryInfo(handle: isize, counters: *mut Counters, size: u32) -> i32;
+    }
+    let size = std::mem::size_of::<Counters>() as u32;
+    let mut c = Counters {
+        size,
+        ..Default::default()
+    };
+    // -1 is the Windows pseudo-handle for the current process.
+    if unsafe { GetProcessMemoryInfo(-1, &mut c, size) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(c.peak)
 }
 
 fn main() -> Result<(), String> {
@@ -89,6 +116,22 @@ fn main() -> Result<(), String> {
         s.indexed_dirs,
         s.verified
     );
+    let start = Instant::now();
+    let sorted = warm.query(0, 0, "", "all", "name", true).unwrap();
+    let first = start.elapsed();
+    let start = Instant::now();
+    let pages = sorted.total.div_ceil(100).min(100);
+    for i in 0..pages {
+        let page = warm.query(0, i * 100, "", "all", "name", true).unwrap();
+        assert_eq!(page.total, sorted.total);
+        std::hint::black_box(page);
+    }
+    println!(
+        "sort_ms={:.3} pages={} cached_mean_ms={:.4}",
+        first.as_secs_f64() * 1000.,
+        pages,
+        start.elapsed().as_secs_f64() * 1000. / pages.max(1) as f64
+    );
     drop(warm);
     let mut ms = Vec::new();
     for _ in 0..runs {
@@ -100,6 +143,11 @@ fn main() -> Result<(), String> {
         }
         ms.push(elapsed);
     }
+    #[cfg(windows)]
+    println!(
+        "peak_working_set_bytes={}",
+        peak_bytes().map_err(|e| e.to_string())?
+    );
     println!("ms={ms:.2?}");
     ms.sort_by(f64::total_cmp);
     println!("median_ms={:.2}", (ms[(runs - 1) / 2] + ms[runs / 2]) / 2.);

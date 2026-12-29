@@ -160,6 +160,7 @@ pub(super) fn listing(
                 let cached = (attrs & 0x5e10 == 0 && key != 0 && size <= i64::MAX as u64)
                     .then_some((info[7], key, size));
                 entries.push(super::Entry {
+                    modified: (q(24)? / 10_000_000).saturating_sub(11_644_473_600),
                     name,
                     attrs,
                     len,

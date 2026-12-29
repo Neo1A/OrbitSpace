@@ -53,6 +53,7 @@ pub struct Row {
     pub allocated: u64,
     pub files: u64,
     pub parent: usize,
+    pub modified: u64,
     /// Subtree issues: read error, estimate, skipped reparse point. Bit 3 marks a duplicate link.
     pub flags: u8,
 }
@@ -61,18 +62,51 @@ struct Node {
     row: Row,
     kids: Vec<usize>,
 }
+// One immutable report owns its last non-default ordering. Never reuse node IDs across scans.
+const QUERY_CACHE_BYTES: usize = 16 * 1024 * 1024;
+#[derive(PartialEq)]
+struct QueryKey {
+    directory: usize,
+    filter: String,
+    kind: String,
+    sort: String,
+    asc: bool,
+}
+struct OrderingIndex {
+    key: QueryKey,
+    ids: Vec<usize>,
+}
+impl OrderingIndex {
+    fn fits(&self) -> bool {
+        self.ids.capacity() * std::mem::size_of::<usize>()
+            + self.key.filter.capacity()
+            + self.key.kind.capacity()
+            + self.key.sort.capacity()
+            <= QUERY_CACHE_BYTES
+    }
+}
+mod search;
+pub use search::{Hits, Search};
 pub struct Report {
+    search: std::sync::Mutex<search::Index>,
+    index: std::sync::Mutex<Option<OrderingIndex>>,
     pub stats: Stats,
     nodes: Vec<Node>,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Page {
     pub here: Row,
+    pub largest: Vec<Row>,
     pub items: Vec<Row>,
     pub total: usize,
     pub crumbs: Vec<Row>,
 }
 impl Report {
+    /// Borrow the immutable scan snapshot without paging or re-reading the disk.
+    pub fn entry(&self, id: usize) -> Option<(&Row, &[usize])> {
+        self.nodes.get(id).map(|n| (&n.row, n.kids.as_slice()))
+    }
+
     pub fn page(&self, id: usize, offset: usize, filter: &str) -> Option<Page> {
         self.query(id, offset, filter, "all", "allocated", false)
     }
@@ -92,46 +126,67 @@ impl Report {
         }
         crumbs.reverse();
         let q = filter.to_lowercase();
-        let mut matches = Vec::new();
-        let ids = if q.is_empty() && kind == "all" && sort == "allocated" && !asc {
-            &n.kids
-        } else {
-            matches.extend(n.kids.iter().copied().filter(|&i| {
-                let r = &self.nodes[i].row;
-                (match kind {
-                    "folder" => r.folder,
-                    "file" => !r.folder,
-                    "issue" => r.flags & 7 != 0,
-                    _ => true,
-                }) && (q.is_empty() || r.name.to_lowercase().contains(&q))
-            }));
-            if sort != "allocated" || asc {
-                matches.sort_unstable_by(|&a, &b| {
-                    let (x, y) = (&self.nodes[a].row, &self.nodes[b].row);
-                    let cmp = match sort {
-                        "name" => x.name.cmp(&y.name),
-                        "logical" => x.logical.cmp(&y.logical),
-                        _ => x.allocated.cmp(&y.allocated),
-                    };
-                    (if asc { cmp } else { cmp.reverse() })
-                        .then_with(|| x.name.cmp(&y.name))
-                        .then(a.cmp(&b))
-                });
-            }
-            &matches
-        };
-        let items = ids
-            .iter()
-            .skip(offset)
-            .take(100)
-            .map(|&i| self.nodes[i].row.clone())
-            .collect();
-        Some(Page {
+        let slice = |ids: &[usize]| Page {
             here: n.row.clone(),
-            items,
+            largest: n
+                .kids
+                .iter()
+                .take(10)
+                .map(|&i| self.nodes[i].row.clone())
+                .collect(),
             total: ids.len(),
             crumbs,
-        })
+            items: ids
+                .iter()
+                .skip(offset)
+                .take(100)
+                .map(|&i| self.nodes[i].row.clone())
+                .collect(),
+        };
+        if q.is_empty() && kind == "all" && sort == "allocated" && !asc {
+            return Some(slice(&n.kids));
+        }
+        let key = QueryKey {
+            directory: id,
+            filter: q,
+            kind: kind.into(),
+            sort: sort.into(),
+            asc,
+        };
+        let mut guard = self.index.lock().unwrap();
+        if let Some(index) = guard.as_ref().filter(|index| index.key == key) {
+            return Some(slice(&index.ids));
+        }
+        let q = &key.filter;
+        let mut matches = Vec::new();
+        matches.extend(n.kids.iter().copied().filter(|&i| {
+            let r = &self.nodes[i].row;
+            (match kind {
+                "folder" => r.folder,
+                "file" => !r.folder,
+                "issue" => r.flags & 7 != 0,
+                _ => true,
+            }) && (q.is_empty() || r.name.to_lowercase().contains(q.as_str()))
+        }));
+        if sort != "allocated" || asc {
+            matches.sort_unstable_by(|&a, &b| {
+                let (x, y) = (&self.nodes[a].row, &self.nodes[b].row);
+                let cmp = match sort {
+                    "name" => x.name.cmp(&y.name),
+                    "logical" => x.logical.cmp(&y.logical),
+                    _ => x.allocated.cmp(&y.allocated),
+                };
+                (if asc { cmp } else { cmp.reverse() })
+                    .then_with(|| x.name.cmp(&y.name))
+                    .then(a.cmp(&b))
+            });
+        }
+        let page = slice(&matches);
+        let index = OrderingIndex { key, ids: matches };
+        if index.fits() {
+            *guard = Some(index);
+        }
+        Some(page)
     }
 }
 
@@ -219,6 +274,7 @@ impl<'a> FileIds<'a> {
 }
 
 struct Entry {
+    modified: u64,
     name: std::ffi::OsString,
     attrs: u32,
     len: u64,
@@ -531,6 +587,11 @@ fn scan_inner(
                         name: entry.file_name(),
                         attrs,
                         len: meta.len(),
+                        modified: meta
+                            .modified()
+                            .ok()
+                            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map_or(0, |d| d.as_secs()),
                         cached: None,
                     });
                 }
@@ -560,6 +621,8 @@ fn scan_inner(
                         id,
                         parent,
                         folder: entry.is_dir(),
+                        // Directory timestamps in Windows enumeration can lag behind direct metadata.
+                        modified: if entry.is_dir() { 0 } else { entry.modified },
                         ..Default::default()
                     };
                     if row.folder {
@@ -683,7 +746,12 @@ fn scan_inner(
         check()?;
     }
     stats.elapsed = start.elapsed().as_millis() as u64;
-    Ok(Report { stats, nodes })
+    Ok(Report {
+        stats,
+        nodes,
+        search: Default::default(),
+        index: Default::default(),
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -898,12 +966,32 @@ fn filters_and_sort_cover_the_entire_directory_before_paging() {
         });
     }
     let report = Report {
+        search: Default::default(),
+        index: Default::default(),
         nodes,
         stats: Stats::default(),
     };
     let p = report
         .query(0, 100, "ITEM", "file", "logical", false)
         .unwrap();
+    let ptr = report.index.lock().unwrap().as_ref().unwrap().ids.as_ptr();
+    let first = report
+        .query(0, 0, "item", "file", "logical", false)
+        .unwrap();
+    assert_eq!(first.items.len(), 100);
+    assert_eq!(
+        ptr,
+        report.index.lock().unwrap().as_ref().unwrap().ids.as_ptr()
+    );
+    report.page(0, 0, "").unwrap();
+    assert_eq!(
+        ptr,
+        report.index.lock().unwrap().as_ref().unwrap().ids.as_ptr()
+    );
+    let mut index = report.index.lock().unwrap().take().unwrap();
+    assert!(index.fits());
+    index.ids = Vec::with_capacity(QUERY_CACHE_BYTES / std::mem::size_of::<usize>() + 1);
+    assert!(!index.fits());
     assert_eq!(p.total, 103);
     assert_eq!(p.items[0].id, 5);
     assert_eq!(

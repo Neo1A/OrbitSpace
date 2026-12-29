@@ -1,3 +1,5 @@
+use crate::analysis::{summarize, Roots, Summary};
+use orbit_engine::{Hits, Search};
 use orbit_engine::{Page, ScanSession, Stats};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,6 +23,8 @@ enum Request {
         job: u32,
     },
     Cancel(u32),
+    Search(Search, usize),
+    Analyze(usize, Roots),
     Page {
         id: usize,
         offset: usize,
@@ -37,6 +41,8 @@ enum Reply {
     Progress(Stats),
     Done(Result<Stats, String>),
     Page(Option<Page>),
+    Hits(Option<Hits>),
+    Analysis(Option<Summary>),
 }
 
 fn send(file: &File, value: &impl Serialize) -> io::Result<()> {
@@ -137,6 +143,22 @@ impl Worker {
         }
     }
 
+    pub fn analyze(&self, id: usize, roots: &Roots) -> io::Result<Option<Summary>> {
+        let pipe = self.0.lock().unwrap();
+        send(&pipe, &Request::Analyze(id, roots.clone()))?;
+        match receive(&pipe, 32 << 20)? {
+            Reply::Analysis(h) => Ok(h),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+    pub fn search(&self, q: Search, offset: usize) -> io::Result<Option<Hits>> {
+        let pipe = self.0.lock().unwrap();
+        send(&pipe, &Request::Search(q, offset))?;
+        match receive(&pipe, 32 << 20)? {
+            Reply::Hits(h) => Ok(h),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
     pub fn page(
         &self,
         id: usize,
@@ -205,7 +227,7 @@ pub fn serve(reader: File) -> io::Result<()> {
                 let saved = report.clone();
                 let scanner = session.clone();
                 let thread = std::thread::spawn(move || {
-                    let outcome = local_target(&path)
+                    let outcome = crate::target::check(&path)
                         .and_then(|()| {
                             scanner
                                 .lock()
@@ -249,24 +271,23 @@ pub fn serve(reader: File) -> io::Result<()> {
                     .and_then(|tree| tree.query(id, offset, &filter, &kind, &sort, asc));
                 send(&writer, &Reply::Page(page))?;
             }
+            Request::Search(q, offset) => {
+                let h = report
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|r| r.search(q, offset));
+                send(&writer, &Reply::Hits(h))?;
+            }
+            Request::Analyze(id, roots) => {
+                let h = report
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|r| summarize(r, id, &roots));
+                send(&writer, &Reply::Analysis(h))?;
+            }
             Request::Cancel(_) => unreachable!(),
         }
     }
-}
-
-pub(crate) fn local_target(path: &str) -> Result<(), String> {
-    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
-    let b = path.as_bytes();
-    if b.len() >= 3
-        && b[0].is_ascii_alphabetic()
-        && &b[1..3] == b":\\"
-        && !path[3..].contains([':', '\0'])
-    {
-        let root = [b[0] as u16, 58, 92, 0];
-        // Removable, fixed, optical, or RAM disk. Reject mapped drives and UNC.
-        if matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3 | 5 | 6) {
-            return Ok(());
-        }
-    }
-    Err("管理员扫描仅支持本地盘符路径".into())
 }

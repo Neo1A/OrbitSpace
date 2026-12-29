@@ -15,7 +15,7 @@ use std::{
 };
 
 pub const LIMIT: usize = 128 << 20;
-const MAGIC: &[u8] = b"ORBUSN02";
+const MAGIC: &[u8] = b"ORBUSN03";
 #[repr(C)]
 struct Blob {
     size: u32,
@@ -260,6 +260,7 @@ fn pack(time: u64, entries: &[Entry]) -> Option<Vec<u8>> {
         b.extend(e.len.to_le_bytes());
         b.extend(id.to_le_bytes());
         b.extend(size.to_le_bytes());
+        b.extend(e.modified.to_le_bytes());
         b.extend(u16::try_from(name.len()).ok()?.to_le_bytes());
         b.extend(name);
     }
@@ -279,8 +280,8 @@ fn unpack(mut b: &[u8], serial: u32, time: u64, dirty: &Dirty, limit: usize) -> 
         let len = q(b, 4)?;
         let id = q(b, 12)?;
         let size = q(b, 20)?;
-        let n = u16::from_le_bytes(b.get(28..30)?.try_into().ok()?) as usize;
-        let name = std::str::from_utf8(b.get(30..30 + n)?).ok()?;
+        let n = u16::from_le_bytes(b.get(36..38)?.try_into().ok()?) as usize;
+        let name = std::str::from_utf8(b.get(38..38 + n)?).ok()?;
         if matches!(name, "" | "." | "..")
             || name.contains(['/', '\\', ':', '\0'])
             || name.len() > 1020
@@ -296,12 +297,13 @@ fn unpack(mut b: &[u8], serial: u32, time: u64, dirty: &Dirty, limit: usize) -> 
             None
         };
         rows.push(Entry {
+            modified: q(b, 28)?,
             name: name.into(),
             attrs,
             len,
             cached,
         });
-        b = &b[30 + n..];
+        b = &b[38 + n..];
     }
     Some(rows)
 }
@@ -418,11 +420,11 @@ fn clean(b: &[u8], dirty: &Dirty) -> bool {
     };
     while !b.is_empty() {
         let Some(id) = q(b, 12) else { return false };
-        if dirty.files.contains(&id) || b.len() < 30 {
+        if dirty.files.contains(&id) || b.len() < 38 {
             return false;
         }
-        let len = u16::from_le_bytes([b[28], b[29]]) as usize;
-        let Some(next) = b.get(30 + len..) else {
+        let len = u16::from_le_bytes([b[36], b[37]]) as usize;
+        let Some(next) = b.get(38 + len..) else {
             return false;
         };
         b = next;
@@ -475,6 +477,7 @@ mod tests {
         let data = pack(
             42,
             &[Entry {
+                modified: 42,
                 name: "样本".into(),
                 attrs: 0,
                 len: 2,
@@ -493,6 +496,63 @@ mod tests {
         assert!(dirty.parse(&b).is_none());
         assert!(dirty.parse(&b[..20]).is_none());
     }
+    #[test]
+    fn broken_or_duplicate_directory_records_are_not_reused() {
+        let mut store = Store::default();
+        store.rows.insert(42, vec![0; 8]);
+        let bytes = store.encode().unwrap();
+        for end in (0..32).chain(33..bytes.len()) {
+            assert!(Store::decode(&bytes[..end]).is_none());
+        }
+        let mut duplicate = bytes.clone();
+        duplicate.extend_from_slice(&bytes[32..]);
+        assert!(Store::decode(&duplicate).is_none());
+        let mut oversized = bytes.clone();
+        oversized[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Store::decode(&oversized).is_none());
+        let mut wrong_version = bytes;
+        wrong_version[0] ^= 1;
+        assert!(Store::decode(&wrong_version).is_none());
+    }
+
+    #[test]
+    fn journal_boundaries_and_invalid_cached_names() {
+        let before = Cursor {
+            serial: 4,
+            journal: 6,
+            next: 80,
+        };
+        let after = Cursor {
+            next: 120,
+            ..before
+        };
+        assert!(before.valid(after, 80));
+        assert!(!before.valid(after, 81));
+        assert!(!before.valid(
+            Cursor {
+                journal: 7,
+                ..after
+            },
+            0
+        ));
+        assert!(!before.valid(Cursor { serial: 5, ..after }, 0));
+        let mut data = pack(
+            42,
+            &[Entry {
+                modified: 42,
+                name: "abc".into(),
+                attrs: 0,
+                len: 2,
+                cached: Some((1, 2, 4)),
+            }],
+        )
+        .unwrap();
+        assert!(unpack(&data, 1, 42, &Dirty::default(), 0).is_none());
+        assert!(unpack(&data, 1, 42, &Dirty::default(), 1).is_some());
+        *data.last_mut().unwrap() = b'/';
+        assert!(unpack(&data, 1, 42, &Dirty::default(), 1).is_none());
+    }
+
     #[test]
     fn protected_snapshot_rejects_tampering_and_truncation() {
         let mut s = Store::default();

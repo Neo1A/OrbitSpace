@@ -1,8 +1,8 @@
-import { useRef, useLayoutEffect, useState } from "react";
+import { useState } from "react";
 
 import { File, Folder, ChevronRight } from "lucide-react";
-import { Distribution, type DistributionFocus } from "./distribution";
-import { OrbitMap } from "./orbit-map";
+import type { DistributionFocus } from "./distribution";
+
 import {
   fmt,
   allocationShare,
@@ -28,6 +28,7 @@ export type Stats = {
   examples: string[];
 };
 export type Row = {
+  modified?: number;
   id: number;
   name: string;
   folder: boolean;
@@ -37,14 +38,23 @@ export type Row = {
   parent: number;
   flags: number;
 };
-export type Page = { here: Row; items: Row[]; crumbs: Row[]; total: number; token: number };
+export type Page = {
+  largest?: Row[];
+  here: Row;
+  items: Row[];
+  crumbs: Row[];
+  total: number;
+  token: number;
+  reportId: number;
+  queryId: number;
+};
 export type T = (zh: string, en: string) => string;
-export function Metric({ n, big = false }: { n?: number; big?: boolean }) {
-  const [value, unit] = n == null ? ["—", ""] : fmt(n).split(" ");
+export function Metric({ n }: { n: number }) {
+  const [value, unit] = fmt(n).split(" ");
   return (
-    <div className={(big ? "hero" : "sub") + "-value num"}>
+    <div className="hero-value">
       {value}
-      <span className={(big ? "hero" : "sub") + "-unit"}>{unit}</span>
+      <span className="hero-unit">{unit}</span>
     </div>
   );
 }
@@ -68,108 +78,15 @@ export function useHighlight(
   t: T,
   go: (id: number) => void,
   filter: string,
+  chartRows: Row[],
 ) {
-  const [hover, set] = useState<DistributionFocus>();
-  const [tooltipOpen, setTooltipOpen] = useState(false);
-  const tipRef = useRef<HTMLDivElement>(null),
-    pos = useRef([0, 0]),
-    frame = useRef(0);
-  function position() {
-    const el = tipRef.current;
-    if (!el) return;
-    const [x, y] = pos.current;
-    const left =
-      x + el.offsetWidth + 26 < innerWidth ? x + 15 : x - el.offsetWidth - 15;
-    const top =
-      y + el.offsetHeight + 24 < innerHeight
-        ? y + 16
-        : y - el.offsetHeight - 16;
-    el.style.translate = Math.max(10, left) + "px " + Math.max(10, top) + "px";
-  }
-  useLayoutEffect(() => {
-    position();
-    return () => cancelAnimationFrame(frame.current);
-  }, [hover, tooltipOpen]);
-  const opening = useRef(0),
-    closing = useRef(0),
-    target = useRef<number | undefined>(undefined),
-    shown = useRef<number | undefined>(undefined);
-  const anchor = useRef([0, 0]);
-  function clearHover() {
-    clearTimeout(opening.current);
-    clearTimeout(closing.current);
-    cancelAnimationFrame(frame.current);
-    shown.current = undefined;
-    target.current = undefined;
-    setTooltipOpen(false);
-  }
-  function reset() {
-    clearHover();
-    set(undefined);
-  }
-  function highlight(index: DistributionFocus) {
-    clearHover();
-    set(index);
-  }
-  useLayoutEffect(
-    () => () => {
-      clearTimeout(opening.current);
-      clearTimeout(closing.current);
-      cancelAnimationFrame(frame.current);
-    },
-    [],
+  // In whole-folder mode a visible row may be in a different position or absent.
+  const [hover, highlight] = useState<DistributionFocus>();
+  const reset = () => highlight(undefined);
+  const order = new Map(
+    chartRows.slice(0, VISIBLE_ITEMS).map((r, i) => [r.id, i]),
   );
-  function reveal(i: number) {
-    clearTimeout(opening.current);
-    clearTimeout(closing.current);
-    shown.current = i;
-    setTooltipOpen(true);
-    set(i);
-  }
-  function follow(i: number, x: number, y: number) {
-    if (i >= VISIBLE_ITEMS) return;
-    pos.current = [x, y];
-    clearTimeout(closing.current);
-    if (shown.current !== undefined) {
-      if (shown.current !== i) reveal(i);
-      cancelAnimationFrame(frame.current);
-      frame.current = requestAnimationFrame(position);
-    } else {
-      // Only show details once the pointer has settled. Slight tremor is fine.
-      if (
-        target.current === i &&
-        Math.hypot(anchor.current[0] - x, anchor.current[1] - y) < 6
-      )
-        return;
-      target.current = i;
-      anchor.current = pos.current;
-      clearTimeout(opening.current);
-      opening.current = window.setTimeout(() => reveal(i), 165);
-    }
-  }
-  const bind = (i: number) => ({
-    onPointerEnter: (e: React.PointerEvent) => {
-      if (e.pointerType !== "touch") follow(i, e.clientX, e.clientY);
-    },
-    onPointerMove: (e: React.PointerEvent) => {
-      if (e.pointerType !== "touch") follow(i, e.clientX, e.clientY);
-    },
-    onPointerLeave: () => {
-      clearTimeout(opening.current);
-      clearTimeout(closing.current);
-      target.current = undefined;
-      if (shown.current !== undefined)
-        closing.current = window.setTimeout(reset, 90);
-    },
-    onFocus: (e: React.FocusEvent) => {
-      if (i < VISIBLE_ITEMS && e.target.matches(":focus-visible")) highlight(i);
-    },
-    onBlur: reset,
-  });
   const ratio = (row: Row) => allocationShare(row.allocated, total);
-  const focus = typeof hover === "number" ? hover : -1;
-  const selected =
-    focus >= 0 && focus < VISIBLE_ITEMS ? rows[focus] : undefined;
   const navigate = (r: Row) => {
     reset();
     if (r.folder) go(r.id);
@@ -179,46 +96,6 @@ export function useHighlight(
       item?.scrollIntoView({ block: "nearest" });
     }
   };
-  const distribution = (
-    <Distribution
-      rows={rows}
-      total={total}
-      t={t}
-      active={hover}
-      onHighlight={highlight}
-      onLeave={reset}
-      open={navigate}
-    />
-  );
-  const orbit = (
-    <OrbitMap
-      rows={rows}
-      total={total}
-      t={t}
-      active={hover}
-      onHighlight={highlight}
-      onLeave={reset}
-      open={navigate}
-    />
-  );
-  const tip = tooltipOpen && selected && (
-    <div ref={tipRef} role="tooltip" className="swatch-tip visible">
-      <div className="swatch-tip-head">
-        <i className="swatch-chip" style={{ background: sliceColor(focus) }} />
-        <span className="swatch-tip-name">{selected.name}</span>
-        <span className="swatch-tip-pct">{shareLabel(ratio(selected))}</span>
-      </div>
-      <div className="swatch-tip-grid">
-        <span>{t("实际分配", "Allocated")}</span>
-        <span className="swatch-tip-val">{fmt(selected.allocated)}</span>
-        <span>{t("逻辑长度", "Logical")}</span>
-        <span className="swatch-tip-val">{fmt(selected.logical)}</span>
-      </div>
-      <div className="swatch-tip-foot">
-        {selected.folder ? t("点击进入目录", "Open folder") : t("文件", "File")}
-      </div>
-    </div>
-  );
   const body = (
     <tbody
       onKeyDown={(e) => {
@@ -250,24 +127,27 @@ export function useHighlight(
     >
       {rows.map((r, i) => {
         const Icon = r.folder ? Folder : File;
+        const index = order.get(r.id);
+        const color =
+          index === undefined ? "var(--neutral-bar)" : sliceColor(index);
         return (
           <tr
             id={"entry-" + r.id}
             tabIndex={i === 0 && !r.folder ? 0 : -1}
             key={r.id}
-            {...bind(i)}
+            onPointerEnter={() => highlight(index)}
+            onPointerLeave={reset}
+            onFocus={() => highlight(index)}
+            onBlur={reset}
             className={
-              (r.folder ? "is-folder " : "") + (i === focus ? "is-hover" : "")
+              (r.folder ? "is-folder " : "") +
+              (index !== undefined && index === hover ? "is-hover" : "")
             }
             onClick={() => navigate(r)}
           >
             <td className="col-name">
               <div className="name-cell">
-                <i
-                  className="row-swatch"
-                  style={{ background: sliceColor(i) }}
-                />
-                <Icon className="row-icon" size={15} />
+                <Icon className="row-icon" size={17} aria-hidden="true" />
                 <button
                   className="row-name"
                   title={r.name}
@@ -296,8 +176,7 @@ export function useHighlight(
                   <i
                     style={{
                       transform: "scaleX(" + ratio(r) + ")",
-                      background:
-                        i < VISIBLE_ITEMS ? sliceColor(i) : "var(--text-muted)",
+                      background: color,
                     }}
                   />
                 </div>
@@ -308,9 +187,7 @@ export function useHighlight(
             <td className="col-state">
               {r.folder ? (
                 <>
-                  <span className="state-meta">
-                    {r.files.toLocaleString()} {t("文件", "files")}
-                  </span>
+                  <span className="state-meta">{r.files.toLocaleString()}</span>
                   <span className="drill-chev">
                     <ChevronRight size={13} />
                   </span>
@@ -322,5 +199,5 @@ export function useHighlight(
       })}
     </tbody>
   );
-  return { body, distribution, orbit, tip, reset };
+  return { body, hover, highlight, navigate, reset };
 }

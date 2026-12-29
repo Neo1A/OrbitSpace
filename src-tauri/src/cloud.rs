@@ -150,21 +150,7 @@ fn identify(path: &Path) -> Option<Feature> {
 }
 
 fn local_directory(p: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if crate::worker::local_target(&p.to_string_lossy()).is_err() {
-            return false;
-        }
-        return p.ancestors().all(|a| {
-            a.symlink_metadata()
-                .is_ok_and(|m| m.is_dir() && m.file_attributes() & 0x400 == 0)
-        });
-    }
-    #[cfg(not(windows))]
-    {
-        p.is_dir()
-    }
+    p.to_str().is_some_and(|s| crate::target::check(s).is_ok())
 }
 
 #[derive(Default)]
@@ -174,10 +160,11 @@ struct Snapshot {
     candidates: HashMap<usize, Feature>,
     consent: u64,
     missed: HashSet<Feature>,
+    staged: Option<(Vec<usize>, bool)>,
 }
 #[derive(Default)]
 pub struct Cloud {
-    snapshot: Mutex<Snapshot>,
+    snapshot: Arc<Mutex<Snapshot>>,
     session: Arc<Mutex<Session>>,
 }
 impl Cloud {
@@ -226,13 +213,16 @@ pub async fn cloud_preview(state: tauri::State<'_, Cloud>, token: u64) -> Result
         s.paths.clone()
     };
     let rows = tauri::async_runtime::spawn_blocking(move || {
+        let roots = crate::analysis::Roots::current();
         paths
             .into_iter()
             .filter_map(|(id, path)| {
                 if !local_directory(&path) {
                     return None;
                 }
-                identify(&path).map(|feature| Candidate { id, feature })
+                identify(&path)
+                    .filter(|f| roots.permits_feature(&path, f.zone == "system"))
+                    .map(|feature| Candidate { id, feature })
             })
             .collect::<Vec<_>>()
     })
@@ -243,6 +233,7 @@ pub async fn cloud_preview(state: tauri::State<'_, Cloud>, token: u64) -> Result
         return Err("stale");
     }
     s.consent += 1;
+    s.staged = None;
     s.candidates = rows.iter().map(|r| (r.id, r.feature)).collect();
     s.missed.clear();
     let session = state.session.try_lock().map_err(|_| "busy")?;
@@ -287,13 +278,51 @@ struct Batch {
     results: Vec<Advice>,
 }
 
-fn validate(data: Value, f: Feature, known: u32) -> Result<(Advice, u32, u32)> {
-    let mut batch: Batch = serde_json::from_value(data).map_err(|_| BAD)?;
-    if batch.schema != 2 || batch.revision < known || batch.results.len() != 1 {
+fn payload(features: &[Feature]) -> Result<Value> {
+    if !(1..=100).contains(&features.len()) {
         return Err(BAD);
     }
-    let a = batch.results.pop().ok_or(BAD)?;
-    if a.id != 1 || a.rule_revision > batch.revision {
+    let items = features
+        .iter()
+        .enumerate()
+        .map(|(i, f)| json!({"ref":i+1,"software":f.software,"zone":f.zone,"signal":f.signal}))
+        .collect::<Vec<_>>();
+    let body = json!({"schema":2,"platform":"windows","items":items});
+    if serde_json::to_vec(&body).map_err(|_| BAD)?.len() > 32768 {
+        return Err(BAD);
+    }
+    Ok(body)
+}
+fn decode(
+    data: Value,
+    features: &[Feature],
+    known: u32,
+) -> Result<(u32, Vec<Option<(Advice, u32)>>)> {
+    let batch: Batch = serde_json::from_value(data).map_err(|_| BAD)?;
+    if batch.schema != 2
+        || batch.revision < known
+        || batch.results.is_empty()
+        || batch.results.len() > features.len()
+    {
+        return Err(BAD);
+    }
+    let mut slots = vec![None; features.len()];
+    for mut item in batch.results {
+        let i = item.id.checked_sub(1).ok_or(BAD)? as usize;
+        let feature = *features.get(i).ok_or(BAD)?;
+        if slots[i].is_some() {
+            return Err(BAD);
+        }
+        validate_item(&item, feature, batch.revision)?;
+        let ttl = batch.ttl_seconds.min(if item.matched { 3600 } else { 600 });
+        // A cached answer is independent of the transient wire reference.
+        item.id = 1;
+        slots[i] = Some((item, ttl));
+    }
+    Ok((batch.revision, slots))
+}
+fn validate_item(a: &Advice, f: Feature, revision: u32) -> Result<()> {
+    if a.rule_revision > revision {
         return Err(BAD);
     }
     if a.matched {
@@ -313,8 +342,7 @@ fn validate(data: Value, f: Feature, known: u32) -> Result<(Advice, u32, u32)> {
     } else if a.risk != "unknown" || a.rule_revision != 0 || !a.explanation.is_empty() {
         return Err(BAD);
     }
-    let ttl = batch.ttl_seconds.min(if a.matched { 86400 } else { 600 });
-    Ok((a, batch.revision, ttl))
+    Ok(())
 }
 
 impl Account {
@@ -422,29 +450,58 @@ impl Account {
             _ => Err("auth"),
         }
     }
-    fn query(&mut self, f: Feature) -> Result<Value> {
-        if let Some((until, a)) = self.cache.get(&f) {
-            if *until > Instant::now() {
-                return Ok(json!({"advice":a,"cached":true,"revision":self.revision}));
-            }
+    fn check(&mut self) -> Result<Value> {
+        let data = self.call(API, "catalog", None)?;
+        if data["schema"] != 2
+            || !data["software"].is_array()
+            || !data["zones"].is_array()
+            || !data["signals"].is_array()
+        {
+            return Err(BAD);
         }
-        let request = json!({"schema":2,"platform":"windows","items":[{"ref":1,"software":f.software,"zone":f.zone,"signal":f.signal}]});
-        let (a, revision, ttl) = validate(
-            self.call(API, "classifications:batch", Some(request))?,
-            f,
-            self.revision,
-        )?;
+        // v2 catalog carries no rule revision. Force a fresh check on the next consent.
+        self.cache.clear();
+        Ok(json!({"count":data["software"].as_array().unwrap().len(),"revision":self.revision}))
+    }
+    fn batch(&mut self, features: &[Feature]) -> Result<Vec<Value>> {
+        let body = payload(features)?;
+        let now = Instant::now();
+        if features
+            .iter()
+            .all(|f| self.cache.get(f).is_some_and(|(until, _)| *until > now))
+        {
+            return Ok(features
+                .iter()
+                .map(|f| json!({"advice":self.cache[f].1,"cached":true,"revision":self.revision}))
+                .collect());
+        }
+        let data = self.call(API, "classifications:batch", Some(body))?;
+        let (revision, slots) = decode(data, features, self.revision)?;
         if revision > self.revision {
             self.cache.clear();
-            self.revision = revision
+            self.revision = revision;
         }
-        if ttl > 0 {
-            self.cache.insert(
-                f,
-                (Instant::now() + Duration::from_secs(ttl.into()), a.clone()),
-            );
-        }
-        Ok(json!({"advice":a,"cached":false,"revision":revision}))
+        Ok(features
+            .iter()
+            .zip(slots)
+            .map(|(f, slot)| {
+                self.cache.remove(f);
+                let Some((a, ttl)) = slot else {
+                    return Value::Null;
+                };
+                if ttl > 0 {
+                    self.cache.insert(
+                        *f,
+                        (Instant::now() + Duration::from_secs(ttl.into()), a.clone()),
+                    );
+                }
+                json!({"advice":a,"cached":false,"revision":revision})
+            })
+            .collect())
+    }
+    #[cfg(test)]
+    fn query(&mut self, f: Feature) -> Result<Value> {
+        Ok(self.batch(&[f])?.remove(0))
     }
     fn feedback(&mut self, f: Feature) -> Result<Value> {
         let result = self.call(
@@ -474,6 +531,12 @@ pub async fn cloud_login(
     otp: String,
 ) -> Result<Value> {
     normal()?;
+    {
+        let mut p = state.snapshot.lock().unwrap();
+        p.consent += 1;
+        p.staged = None;
+        p.missed.clear();
+    }
     let session = state.session.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut s = session.try_lock().map_err(|_| "busy")?;
@@ -515,54 +578,7 @@ pub async fn cloud_logout(state: tauri::State<'_, Cloud>, clear_only: bool) -> R
     .map_err(|_| BAD)
 }
 
-#[tauri::command]
-pub async fn cloud_send(
-    state: tauri::State<'_, Cloud>,
-    token: u64,
-    consent: u64,
-    id: usize,
-    feedback: bool,
-) -> Result<Value> {
-    normal()?;
-    let (f, path) = {
-        let mut s = state.snapshot.lock().unwrap();
-        if s.token != token || s.consent != consent {
-            return Err("stale");
-        }
-        let f = *s.candidates.get(&id).ok_or("stale")?;
-        if feedback && !s.missed.contains(&f) {
-            return Err("stale");
-        }
-        let path = s.paths.iter().find(|r| r.0 == id).ok_or("stale")?.1.clone();
-        s.consent += 1;
-        (f, path)
-    };
-    let session = state.session.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        if !local_directory(&path) || identify(&path) != Some(f) {
-            return Err("stale");
-        }
-        let mut s = session.try_lock().map_err(|_| "busy")?;
-        let a = s.account.as_mut().filter(|a| a.ready).ok_or("auth")?;
-        let result = if feedback { a.feedback(f) } else { a.query(f) };
-        if result == Err("auth") {
-            s.account = None
-        }
-        result
-    })
-    .await
-    .map_err(|_| BAD)??;
-    let mut s = state.snapshot.lock().unwrap();
-    if s.token != token || s.consent != consent + 1 {
-        return Err("stale");
-    }
-    if feedback {
-        s.missed.remove(&f);
-    } else if result["advice"]["matched"] == false {
-        s.missed.insert(f);
-    }
-    Ok(result)
-}
+pub mod transfer;
 
 #[cfg(test)]
 mod tests {
@@ -621,7 +637,7 @@ mod tests {
                 assert_eq!(response["advice"]["matched"], true);
                 assert_eq!(response["advice"]["risk"], risk);
                 assert_eq!(a.query(f).unwrap()["cached"], true);
-                println!("MATCH {} {} {} CACHE_OK", f.software, risk, a.revision);
+                println!("MATCH CACHE_OK");
             }
         }));
         a.call(AUTH, "28a6f9c10e53", Some(json!({})))
@@ -629,6 +645,31 @@ mod tests {
         assert_eq!(a.call(API, "catalog", None), Err("auth"));
         println!("LOGOUT_OK");
         assert!(checks.is_ok());
+    }
+
+    #[test]
+    fn late_page_cannot_repopulate_retired_snapshot() {
+        let cloud = Cloud::default();
+        let old = cloud.invalidate();
+        let new = cloud.invalidate();
+        let root = orbit_engine::Row {
+            folder: true,
+            name: "C:\\".into(),
+            ..Default::default()
+        };
+        let page = Page {
+            largest: vec![],
+            here: root.clone(),
+            crumbs: vec![root],
+            items: vec![],
+            total: 0,
+        };
+        cloud.remember(old, &page);
+        assert!(cloud.snapshot.lock().unwrap().paths.is_empty());
+        cloud.remember(new, &page);
+        assert_eq!(cloud.snapshot.lock().unwrap().paths.len(), 1);
+        cloud.invalidate();
+        assert!(cloud.snapshot.lock().unwrap().paths.is_empty());
     }
 
     #[test]
@@ -735,8 +776,8 @@ mod tests {
         let f = feature("windows", "system", "dependency");
         let mut data = json!({"schema":2,"revision":7,"ttlSeconds":3600,"results":[{"ref":1,"matched":true,
             "risk":"protected","explanation":"系统保护","ruleRevision":3}]});
-        assert!(validate(data.clone(), f, 7).is_ok());
-        assert!(validate(data.clone(), f, 8).is_err());
+        assert!(decode(data.clone(), &[f], 7).is_ok());
+        assert!(decode(data.clone(), &[f], 8).is_err());
         for (field, value) in [
             ("ref", json!(2)),
             ("risk", json!("review")),
@@ -746,10 +787,188 @@ mod tests {
         ] {
             let mut wrong = data.clone();
             wrong["results"][0][field] = value;
-            assert!(validate(wrong, f, 0).is_err());
+            assert!(decode(wrong, &[f], 0).is_err());
         }
         data["results"] = json!([]);
-        assert!(validate(data, f, 0).is_err());
+        assert!(decode(data, &[f], 0).is_err());
+    }
+
+    #[test]
+    fn timeout_and_auth_failures() {
+        for step in ["timeout", "OTP_INVALID", "UNEXPECTED", "TWO_FACTOR_SETUP"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut a = Account::new().unwrap();
+            a.origin = format!("http://{}", listener.local_addr().unwrap());
+            let t = std::thread::spawn(move || {
+                for i in 0..2 {
+                    let (mut c, _) = listener.accept().unwrap();
+                    let mut r = BufReader::new(&c);
+                    let mut headers = String::new();
+                    while !headers.ends_with("\r\n\r\n") {
+                        assert!(r.read_line(&mut headers).unwrap() > 0)
+                    }
+                    if step == "timeout" {
+                        std::thread::sleep(Duration::from_millis(3200));
+                        break;
+                    }
+                    let n = headers
+                        .to_lowercase()
+                        .lines()
+                        .find_map(|s| {
+                            s.strip_prefix("content-length: ")
+                                .and_then(|v| v.parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    r.read_exact(&mut vec![0; n]).unwrap();
+                    let data = if i == 0 {
+                        json!({"headerName":"X-CSRF-TOKEN","token":"sample"})
+                    } else {
+                        json!({"nextStep":step})
+                    };
+                    let body = json!({"code":200,"data":data}).to_string();
+                    write!(
+                        c,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .unwrap();
+                }
+            });
+            if step == "timeout" {
+                assert_eq!(a.check(), Err("offline"))
+            } else {
+                let otp = if step == "OTP_INVALID" { "invalid" } else { "" };
+                assert_eq!(
+                    a.authenticate("test".into(), "fixture".into(), otp.into()),
+                    Err(if step == "TWO_FACTOR_SETUP" {
+                        "setup"
+                    } else {
+                        "auth"
+                    })
+                );
+                assert!(!a.ready);
+            }
+            t.join().unwrap();
+        }
+    }
+    #[test]
+    fn transport_fails_closed() {
+        for (status, expected) in [
+            (401, "auth"),
+            (403, "auth"),
+            (429, "limit"),
+            (503, "offline"),
+            (302, "offline"),
+            (200, BAD),
+        ] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut a = Account::new().unwrap();
+            a.origin = format!("http://{}", l.local_addr().unwrap());
+            let thread = std::thread::spawn(move || {
+                let (mut c, _) = l.accept().unwrap();
+                let mut r = BufReader::new(&c);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(r.read_line(&mut headers).unwrap() > 0)
+                }
+                let body = if status == 200 {
+                    " ".repeat(131073)
+                } else {
+                    String::new()
+                };
+                let _=write!(c,"HTTP/1.1 {status} Test\r\nLocation: /redirected\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
+            });
+            assert_eq!(a.check(), Err(expected));
+            thread.join().unwrap();
+            assert_eq!(a.check(), Err("offline"));
+        }
+    }
+
+    #[test]
+    fn batch_bounds_mapping_and_expiry() {
+        let f = feature("edge", "app_data", "cache");
+        assert!(payload(&[]).is_err());
+        assert!(payload(&[f; 100]).is_ok());
+        assert!(payload(&[f; 101]).is_err());
+        let huge = feature("x".repeat(33000).leak(), "system", "cache");
+        assert!(payload(&[huge]).is_err());
+        let row =
+            |i| json!({"ref":i,"matched":false,"risk":"unknown","explanation":"","ruleRevision":0});
+        let body = |results: Vec<Value>| json!({"schema":2,"revision":7,"ttlSeconds":99999,"results":results});
+        let (_, slots) = decode(body(vec![row(3), row(1)]), &[f; 3], 7).unwrap();
+        assert!(slots[1].is_none() && slots[2].as_ref().unwrap().1 == 600);
+        for items in [vec![row(1), row(1)], vec![row(0)], vec![row(3)]] {
+            assert!(decode(body(items), &[f; 2], 0).is_err());
+        }
+        let mut zero = body(vec![row(1)]);
+        zero["ttlSeconds"] = json!(0);
+        assert_eq!(decode(zero, &[f], 7).unwrap().1[0].as_ref().unwrap().1, 0);
+    }
+    #[test]
+    #[ignore = "Requires isolated loopback Enterprise test fixture"]
+    fn isolated_enterprise() {
+        let port = std::env::var("ORBIT_TEST_PORT")
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let mut password = String::new();
+        std::io::stdin().read_line(&mut password).unwrap();
+        let mut a = Account::new().unwrap();
+        a.origin = format!("http://127.0.0.1:{port}");
+        assert_eq!(
+            a.authenticate(
+                "orbit-fixture".into(),
+                password.trim().into(),
+                String::new()
+            )
+            .unwrap()["otp"],
+            false
+        );
+        assert!(a.check().unwrap()["count"].as_u64().unwrap() >= 14);
+        #[cfg(windows)]
+        {
+            let sample = std::env::current_dir()
+                .unwrap()
+                .join("target")
+                .join("orbit-project");
+            std::fs::create_dir_all(sample.join("node_modules")).unwrap();
+            std::fs::write(sample.join("package.json"), "{}").unwrap();
+            let local = orbit_engine::scan(
+                sample.clone(),
+                false,
+                &std::sync::atomic::AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap()
+            .page(0, 0, "")
+            .unwrap();
+            let remote = crate::admin::test_page(&sample);
+            for page in [local, remote] {
+                let cloud = Cloud::default();
+                let token = cloud.invalidate();
+                cloud.remember(token, &page);
+                let paths = cloud.snapshot.lock().unwrap().paths.clone();
+                let features: Vec<_> = paths.iter().filter_map(|(_, p)| identify(p)).collect();
+                assert_eq!(features, vec![feature("npm", "project", "dependency")]);
+                assert_eq!(a.batch(&features).unwrap()[0]["advice"]["risk"], "review");
+                a.check().unwrap();
+            }
+        }
+        let fs = [
+            feature("edge", "app_data", "cache"),
+            feature("other", "app_data", "logs"),
+            feature("windows", "system", "dependency"),
+        ];
+        let answers = a.batch(&fs).unwrap();
+        assert_eq!(answers[0]["advice"]["risk"], "app_managed");
+        assert_eq!(answers[1]["advice"]["matched"], false);
+        assert_eq!(answers[2]["advice"]["risk"], "protected");
+        assert!(a.batch(&fs).unwrap().iter().all(|v| v["cached"] == true));
+        a.cache.get_mut(&fs[0]).unwrap().0 = Instant::now();
+        assert_eq!(a.batch(&fs).unwrap()[0]["cached"], false);
+        assert!(a.check().is_ok() && a.cache.is_empty());
+        a.call(AUTH, "28a6f9c10e53", Some(json!({}))).unwrap();
     }
 
     #[test]

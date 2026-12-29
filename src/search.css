@@ -1,0 +1,210 @@
+.disk-search form {
+  display: grid;
+  grid-template-columns: 1.6fr 1.18fr 0.85fr 1fr auto auto;
+  align-items: end;
+  gap: 10px;
+  padding: 5px 0 14px;
+  border-bottom: 1px solid var(--hairline);
+}
+.disk-search label {
+  display: grid;
+  gap: 5px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  min-width: 0;
+}
+.disk-search .advanced-toggle {
+  height: 33px;
+  gap: 6px;
+  white-space: nowrap;
+}
+.disk-search .advanced-toggle:is([aria-expanded="true"], :has(b)) {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.advanced-toggle b {
+  display: grid;
+  place-items: center;
+  background: var(--primary);
+  color: white;
+  border-radius: 50%;
+  width: 18px;
+  font-size: 11px;
+  height: 18px;
+}
+.extra-filters {
+  grid-column: 1/-1;
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr 0.85fr 0.85fr 1.12fr 1.12fr;
+  gap: 10px;
+  margin-top: 3px;
+}
+.extra-note,
+.hit-nav,
+.row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.extra-note {
+  grid-column: 1/-1;
+  justify-content: space-between;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.extra-note .tool {
+  height: 24px;
+}
+.extra-note .tool,
+.hit-nav .tool {
+  font-size: 12px;
+  color: var(--accent);
+}
+.hit-nav {
+  flex: none;
+  min-height: 42px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.hit-nav b {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+.hit-nav span {
+  margin-left: auto;
+}
+.hit-nav button {
+  color: var(--accent);
+}
+.hit-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  scroll-padding-top: 32px;
+  overscroll-behavior: contain;
+}
+.hit-list > div {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) 90px 90px 174px;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--hairline);
+  text-align: right;
+}
+.hit-list > div:first-child {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 12px;
+  min-height: 31px;
+  border-radius: 7px;
+}
+.hit-list > div:first-child span:nth-child(2) {
+  text-align: left;
+}
+.hit-list > div[data-active="false"]:hover {
+  background: var(--hover);
+}
+.hit-list > div[data-active="true"] {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 var(--accent);
+}
+.hit-list > div > svg {
+  color: var(--folder);
+}
+.hit-list button {
+  padding-block: 3px;
+  text-align: left;
+}
+.hit-list button:focus-visible {
+  outline-offset: 0;
+}
+.hit-list button,
+.hit-list small,
+.disk-search footer p,
+.disk-search footer p span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hit-list small {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.hit-list p {
+  text-align: center;
+  margin-top: 32px;
+  color: var(--text-muted);
+}
+.disk-search footer {
+  border-top: 1px solid var(--hairline-strong);
+  padding-top: 12px;
+}
+.disk-search footer p {
+  margin-bottom: 9px;
+  user-select: text;
+}
+.disk-search footer p span {
+  color: var(--text-muted);
+  margin-left: 9px;
+  font-size: 12px;
+}
+.row-actions {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.row-actions button {
+  color: var(--text-secondary);
+  background: var(--bg-pill-track);
+  font-size: 12px;
+  padding: 7px 10px;
+  white-space: nowrap;
+}
+.row-actions button:first-child,
+.row-actions button:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.row-actions button:nth-child(4) {
+  margin-left: auto;
+}
+@media (max-width: 1110px) {
+  .extra-filters {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .extra-filters label:nth-child(3) {
+    grid-column: span 2;
+  }
+  .row-actions button {
+    padding-inline: 7px;
+  }
+}
+@media (max-height: 665px) {
+  .disk-search form {
+    padding-block: 0 9px;
+    gap: 7px;
+  }
+  .extra-filters {
+    gap: 6px;
+    margin-top: 0;
+  }
+  .hit-nav {
+    min-height: 35px;
+  }
+  .disk-search label {
+    gap: 3px;
+  }
+}
+@media (max-height: 570px) {
+  .disk-search form {
+    max-height: 38vh;
+    overflow: auto;
+    flex: none;
+    padding: 3px;
+  }
+}

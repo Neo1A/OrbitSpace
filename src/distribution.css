@@ -1,90 +1,11 @@
-/* The ring carries area. Each entry keeps a full-size, independent hit target. */
 .distribution {
-  --rest-ink: #a1aec4;
-  --wheel: 96px;
+  --wheel: 110px;
+  --rest-ink: var(--seg-rest);
   container-type: inline-size;
-  color: var(--text-primary);
-  background: var(--bg-surface);
-  border: 1px solid var(--hairline-strong);
-  border-radius: 16px;
-  padding: 0 14px;
-  margin: 0 0 4px;
-  font-variant-numeric: tabular-nums;
 }
-html[data-theme="dark"] .distribution {
-  --rest-ink: #6f809b;
-}
-.dist-head,
-.dist-toggle,
-.dist-rest {
-  display: flex;
-  align-items: center;
-}
-.dist-head {
-  justify-content: space-between;
-  gap: 16px;
-  min-height: 36px;
-}
-.dist-toggle {
-  font-size: 13px;
-  font-weight: 650;
-  gap: 6px;
-  min-height: 28px;
-  border-radius: 6px;
-}
-.dist-toggle svg {
-  color: var(--text-muted);
-  transition: transform 0.22s var(--settle);
-}
-.dist-toggle[aria-expanded="false"] svg {
-  transform: rotate(-90deg);
-}
-.dist-toggle:hover {
-  color: var(--accent);
-}
-.dist-toggle span,
-.dist-rest,
 .dist-share {
   color: var(--text-muted);
   font-size: 12px;
-  font-weight: 400;
-}
-.dist-toggle span {
-  margin-left: 5px;
-}
-.dist-rest {
-  gap: 8px;
-  cursor: default;
-}
-.dist-rest i {
-  background: var(--rest-ink);
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-}
-.dist-rest b {
-  font-weight: 550;
-  color: var(--text-secondary);
-}
-.dist-rest > span {
-  color: var(--text-subtle);
-}
-.dist-disclosure {
-  display: grid;
-  grid-template-rows: 1fr;
-  opacity: 1;
-  transition:
-    grid-template-rows 0.24s var(--settle),
-    opacity 0.18s ease;
-}
-.dist-disclosure[aria-hidden="true"] {
-  grid-template-rows: 0fr;
-  opacity: 0;
-  pointer-events: none;
-}
-.dist-clip {
-  overflow: hidden;
-  min-height: 0;
 }
 .dist-layout {
   display: grid;
@@ -236,9 +157,7 @@ html[data-theme="dark"] .distribution {
   .distribution {
     --wheel: 84px;
   }
-  .dist-head {
-    min-height: 32px;
-  }
+
   .dist-layout {
     padding: 1px 0 7px;
   }

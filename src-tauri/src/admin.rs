@@ -229,6 +229,38 @@ fn launch_failure(error: io::Error) -> Result<bool, String> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_page(dir: &std::path::Path) -> orbit_engine::Page {
+    let id = std::process::id();
+    let pipe = listen(id).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "admin::tests::same_binary_pipe_scan_page_and_disconnect",
+        ])
+        .env("ORBITSPACE_PIPE_TEST_PID", id.to_string())
+        .spawn()
+        .unwrap();
+    let worker = accept(pipe, &child).unwrap();
+    worker
+        .scan(
+            dir.display().to_string(),
+            false,
+            1,
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap()
+        .unwrap();
+    let page = worker
+        .page(0, 0, String::new(), "all".into(), "allocated".into(), false)
+        .unwrap()
+        .unwrap();
+    drop(worker);
+    assert!(child.wait().unwrap().success());
+    page
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -290,6 +322,29 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(page.items[0].name, "main.rs");
+        let hits = worker
+            .search(
+                orbit_engine::Search {
+                    direct: true,
+                    pattern: "mai?.rs".into(),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(hits.done);
+        assert_eq!(hits.total, 1);
+        assert_eq!(hits.items[0].0.id, page.items[0].id);
+        assert!(hits.items[0].1.ends_with(r"\main.rs"));
+        let result = worker
+            .analyze(0, &crate::analysis::Roots::current())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result.groups.iter().map(|g| g.count).sum::<u64>(),
+            stats.files
+        );
         drop(worker);
         assert!(child.wait().unwrap().success());
     }
